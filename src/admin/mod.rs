@@ -831,6 +831,7 @@ async fn get_streaming_config(
         "proxy_chunk_concurrency": s.proxy_chunk_concurrency,
         "proxy_cache_size_mb": s.proxy_cache_size_mb,
         "proxy_cache_idle_clear_secs": s.proxy_cache_idle_clear_secs,
+        "proxy_rate_limit_mbps": s.proxy_rate_limit_mbps,
         "enable_transcode_sources": s.enable_transcode_sources,
         "enable_audio_transcode": s.enable_audio_transcode,
         "ffmpeg_available": state.ffmpeg_version.is_some(),
@@ -848,6 +849,7 @@ struct UpdateStreamingReq {
     proxy_chunk_concurrency: Option<usize>,
     proxy_cache_size_mb: Option<usize>,
     proxy_cache_idle_clear_secs: Option<u64>,
+    proxy_rate_limit_mbps: Option<u64>,
     enable_transcode_sources: Option<bool>,
     enable_audio_transcode: Option<bool>,
 }
@@ -916,6 +918,15 @@ async fn update_streaming_config(
             &state.db,
             settings::KEY_PROXY_CACHE_IDLE_CLEAR_SECS,
             &s.proxy_cache_idle_clear_secs.to_string(),
+        )
+        .await;
+    }
+    if let Some(rl) = req.proxy_rate_limit_mbps {
+        s.proxy_rate_limit_mbps = rl.clamp(0, 500);
+        let _ = settings::set(
+            &state.db,
+            settings::KEY_PROXY_RATE_LIMIT_MBPS,
+            &s.proxy_rate_limit_mbps.to_string(),
         )
         .await;
     }

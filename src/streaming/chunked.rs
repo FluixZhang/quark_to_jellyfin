@@ -554,6 +554,11 @@ pub async fn serve_chunked(
     let stream_id = new_id();
 
     let is_internal = user_id == "internal-ffmpeg";
+    let rate_limit_bps: u64 = if is_internal {
+        0
+    } else {
+        state.settings_snapshot().await.proxy_rate_limit_mbps * 1024 * 1024
+    };
     let prod_state = state.clone();
     let prod_fid = fid.to_string();
     let prod_stream_id = stream_id.clone();
@@ -580,6 +585,18 @@ pub async fn serve_chunked(
         let mut next_spawn = first_chunk;
         let mut total_sent = 0u64;
         let mut last_reported = 0u64;
+        let pace_start = std::time::Instant::now();
+        // Allow a 4 MB initial burst for instant playback start before applying pacing
+        const BURST_BYTES: u64 = 4 * 1024 * 1024;
+        let pace = |sent: u64| async move {
+            if rate_limit_bps > 0 && sent > BURST_BYTES {
+                let expected = Duration::from_secs_f64((sent - BURST_BYTES) as f64 / rate_limit_bps as f64);
+                let elapsed = pace_start.elapsed();
+                if expected > elapsed {
+                    tokio::time::sleep(expected - elapsed).await;
+                }
+            }
+        };
 
         let spawn_one = |idx: u64, with_tap: bool| {
             let st = prod_state.clone();
@@ -670,6 +687,7 @@ pub async fn serve_chunked(
                                 }
                             }
                         }
+                        pace(total_sent).await;
                     }
                 }
                 if client_closed {
@@ -730,6 +748,7 @@ pub async fn serve_chunked(
                             }
                         }
                     }
+                    pace(total_sent).await;
                 }
             }
             if closed {

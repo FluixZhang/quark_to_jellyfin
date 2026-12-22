@@ -155,6 +155,7 @@ pub struct RuntimeSettings {
     pub proxy_chunk_concurrency: usize, // 0 disables chunked prefetch (raw passthrough)
     pub proxy_cache_size_mb: usize,
     pub proxy_cache_idle_clear_secs: u64,
+    pub proxy_rate_limit_mbps: u64, // 0 = unlimited, MB/s per active stream
     pub enable_transcode_sources: bool,
     pub enable_audio_transcode: bool,
     // Sync settings
@@ -192,6 +193,7 @@ impl RuntimeSettings {
             proxy_chunk_concurrency: 4,
             proxy_cache_size_mb: 256,
             proxy_cache_idle_clear_secs: 600,
+            proxy_rate_limit_mbps: 0,
             enable_transcode_sources: false,
             enable_audio_transcode: false,
             scan_interval_secs: 3600,

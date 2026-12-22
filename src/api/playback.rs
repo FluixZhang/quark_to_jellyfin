@@ -396,6 +396,7 @@ async fn stream_video_impl(
 
 pub async fn stream_transcode_segment(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path((item_id, resolution)): Path<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
@@ -413,14 +414,29 @@ pub async fn stream_transcode_segment(
         .fetch_optional(&state.db)
         .await
         .unwrap_or(None);
-    let Some(fid) = item.and_then(|i| i.quark_fid) else {
+    let Some(item) = item else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    stream_quark_transcode_segment(state, &fid, &resolution, seg_url, &headers, Method::GET).await
+    let Some(fid) = item.quark_fid.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    stream_quark_transcode_segment(
+        state,
+        fid,
+        &item.id,
+        &item.name,
+        &resolution,
+        seg_url,
+        extract_client_ip(&headers, Some(peer)),
+        &headers,
+        Method::GET,
+    )
+    .await
 }
 
 pub async fn stream_transcode_segment_head(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path((item_id, resolution)): Path<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
@@ -438,10 +454,24 @@ pub async fn stream_transcode_segment_head(
         .fetch_optional(&state.db)
         .await
         .unwrap_or(None);
-    let Some(fid) = item.and_then(|i| i.quark_fid) else {
+    let Some(item) = item else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    stream_quark_transcode_segment(state, &fid, &resolution, seg_url, &headers, Method::HEAD).await
+    let Some(fid) = item.quark_fid.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    stream_quark_transcode_segment(
+        state,
+        fid,
+        &item.id,
+        &item.name,
+        &resolution,
+        seg_url,
+        extract_client_ip(&headers, Some(peer)),
+        &headers,
+        Method::HEAD,
+    )
+    .await
 }
 
 pub async fn stream_subtitle_no_source(

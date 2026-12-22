@@ -9,6 +9,7 @@ export default function Streaming({ toast }) {
   const [chunkConc, setChunkConc] = useState(4)
   const [cacheSizeMb, setCacheSizeMb] = useState(256)
   const [cacheIdleSecs, setCacheIdleSecs] = useState(600)
+  const [rateLimitMbps, setRateLimitMbps] = useState(0)
   const [enableTranscode, setEnableTranscode] = useState(false)
   const [enableAudioTranscode, setEnableAudioTranscode] = useState(false)
   const [ffmpegAvailable, setFfmpegAvailable] = useState(null)
@@ -23,6 +24,7 @@ export default function Streaming({ toast }) {
       setChunkConc(c.proxy_chunk_concurrency ?? 4)
       setCacheSizeMb(c.proxy_cache_size_mb ?? 256)
       setCacheIdleSecs(c.proxy_cache_idle_clear_secs ?? 600)
+      setRateLimitMbps(c.proxy_rate_limit_mbps ?? 0)
       setEnableTranscode(!!c.enable_transcode_sources)
       setEnableAudioTranscode(!!c.enable_audio_transcode)
       setFfmpegAvailable(!!c.ffmpeg_available)
@@ -47,6 +49,7 @@ export default function Streaming({ toast }) {
           proxy_chunk_concurrency: Number(chunkConc),
           proxy_cache_size_mb: Number(cacheSizeMb),
           proxy_cache_idle_clear_secs: Number(cacheIdleSecs),
+          proxy_rate_limit_mbps: Number(rateLimitMbps),
           enable_transcode_sources: enableTranscode,
           enable_audio_transcode: enableAudioTranscode,
         }),
@@ -175,6 +178,18 @@ export default function Streaming({ toast }) {
             <label className="mb-1 block text-xs text-zinc-400">上游连接超时（秒）</label>
             <input className="input" type="number" min={5} value={timeout} onChange={(e) => setTimeoutVal(e.target.value)} />
             <p className="mt-1 text-[11px] text-zinc-500">单个上游请求建立连接超时</p>
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-zinc-400">单流出口限速 (MB/s)</label>
+            <input
+              className="input"
+              type="number"
+              min={0}
+              max={500}
+              value={rateLimitMbps}
+              onChange={(e) => setRateLimitMbps(e.target.value)}
+            />
+            <p className="mt-1 text-[11px] text-zinc-500">防止播放器（如 Tsukimi/mpv）开播瞬时拉满缓存；0 表示不限速</p>
           </div>
         </div>
         <button onClick={save} className="btn-primary"><Save className="h-4 w-4" /> 保存</button>

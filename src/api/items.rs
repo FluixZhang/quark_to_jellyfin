@@ -280,21 +280,53 @@ async fn query_items(
 pub async fn items_suggestions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
+    let query = merge_query_pairs(pairs);
     let auth = match require_auth(&state, &headers, &query).await {
         Ok(u) => u,
         Err(r) => return r,
     };
     let limit = q_i64(&query, "limit").unwrap_or(12).clamp(1, 50);
-    let rows: Vec<MediaItemRow> = sqlx::query_as(
-        "SELECT * FROM media_items WHERE item_type IN ('Movie', 'Series')
-         ORDER BY updated_at DESC LIMIT ?",
-    )
-    .bind(limit)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
+    let types_param = q_get(&query, "type").filter(|s| !s.is_empty());
+    let rows: Vec<MediaItemRow> = if let Some(tstr) = types_param {
+        let allowed: Vec<&str> = tstr
+            .split(',')
+            .map(str::trim)
+            .filter(|s| matches!(*s, "Movie" | "Series" | "Episode"))
+            .collect();
+        if allowed.is_empty() {
+            sqlx::query_as(
+                "SELECT * FROM media_items WHERE item_type IN ('Movie', 'Series')
+                 ORDER BY updated_at DESC LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+        } else {
+            let mut qb = QueryBuilder::new("SELECT * FROM media_items WHERE item_type IN (");
+            let mut sep = qb.separated(", ");
+            for t in allowed {
+                sep.push_bind(t);
+            }
+            sep.push_unseparated(") ORDER BY updated_at DESC LIMIT ");
+            qb.push_bind(limit);
+            qb.build_query_as()
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default()
+        }
+    } else {
+        sqlx::query_as(
+            "SELECT * FROM media_items WHERE item_type IN ('Movie', 'Series')
+             ORDER BY updated_at DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+    };
     let total = rows.len();
     let dtos = hydrate_items(&state, &auth.id, Some(&auth.token), &rows).await;
     Json(json!({ "Items": dtos, "TotalRecordCount": total, "StartIndex": 0 })).into_response()
@@ -304,9 +336,9 @@ pub async fn items_suggestions_for_user(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(_user_id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
-    items_suggestions(State(state), headers, Query(query)).await
+    items_suggestions(State(state), headers, Query(pairs)).await
 }
 
 pub async fn latest_items(

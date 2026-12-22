@@ -16,10 +16,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use axum::extract::Request;
 use axum::http::StatusCode;
-use axum::Router;
+use axum::response::Response;
+use axum::{Router, ServiceExt};
+use std::convert::Infallible;
+use std::task::{Context as TaskContext, Poll};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
+use tower::Service;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
@@ -125,6 +130,10 @@ async fn main() -> anyhow::Result<()> {
         .fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
             let st = fb_state.clone();
             async move {
+                let path = uri.path();
+                if path == "/socket" || path == "/embywebsocket" || path == "/emby/socket" {
+                    return (StatusCode::NOT_IMPLEMENTED, "WebSocket not enabled");
+                }
                 tracing::warn!(method = %method, uri = %uri, "404 Not Found");
                 st.push_log("warn", "http", format!("404 {method} {uri}")).await;
                 (StatusCode::NOT_FOUND, "Not Found")
@@ -147,13 +156,50 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("failed to bind {addr}"))?;
 
     tracing::info!("Listening on http://{addr} (Admin UI: http://{addr}/admin)");
+    let svc = LowercaseJellyfinService(app);
     axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        svc.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+/// Lowercases the URI path for all non-`/admin` routes before Axum route matching,
+/// preserving query strings verbatim so Jellyfin/Emby clients using arbitrary casing
+/// (`/Items/...`, `/items/...`, `/Emby/...`) always match canonical lowercase routes.
+#[derive(Clone)]
+struct LowercaseJellyfinService(Router);
+
+impl Service<Request> for LowercaseJellyfinService {
+    type Response = Response;
+    type Error = Infallible;
+    type Future = <Router as Service<Request>>::Future;
+
+    fn poll_ready(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        <Router as Service<Request>>::poll_ready(&mut self.0, cx)
+    }
+
+    fn call(&mut self, mut req: Request) -> Self::Future {
+        let uri = req.uri();
+        let path = uri.path();
+        if !path.starts_with("/admin") && path.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = path.to_ascii_lowercase();
+            let new_pq = match uri.query() {
+                Some(q) => format!("{lower}?{q}"),
+                None => lower,
+            };
+            if let Ok(pq) = new_pq.parse::<axum::http::uri::PathAndQuery>() {
+                let mut parts = uri.clone().into_parts();
+                parts.path_and_query = Some(pq);
+                if let Ok(new_uri) = axum::http::Uri::from_parts(parts) {
+                    *req.uri_mut() = new_uri;
+                }
+            }
+        }
+        self.0.call(req)
+    }
 }
 
 fn spawn_net_sampler(state: Arc<AppState>) {
@@ -205,6 +251,14 @@ fn spawn_chunk_cache_reaper(state: Arc<AppState>) {
         ticker.tick().await; // consume immediate tick
         loop {
             ticker.tick().await;
+            // Prune stale HLS active_streams entries (> 45s without segment fetches)
+            {
+                let now = util::now_unix();
+                let mut guard = state.active_streams.write().await;
+                guard.retain(|k, (info, _)| {
+                    !(k.starts_with("hls:") && now.saturating_sub(info.started_at) > 45)
+                });
+            }
             let has_active = !state.active_streams.read().await.is_empty();
             if has_active {
                 idle_since = None;

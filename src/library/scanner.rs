@@ -593,6 +593,13 @@ async fn execute_scan(
     .execute(&state.db)
     .await?;
 
+    // Prune orphaned media_probe_cache entries
+    let _ = sqlx::query(
+        "DELETE FROM media_probe_cache WHERE NOT EXISTS (SELECT 1 FROM media_items m WHERE m.id = media_probe_cache.item_id)",
+    )
+    .execute(&state.db)
+    .await;
+
     Ok((scanned_dirs, added, updated, deleted))
 }
 
@@ -907,6 +914,11 @@ async fn upsert_file_item(
                 .execute(&state.db)
                 .await?;
             }
+            // Invalidate cached ffprobe stream info because the underlying file changed
+            let _ = sqlx::query("DELETE FROM media_probe_cache WHERE item_id = ?")
+                .bind(&id)
+                .execute(&state.db)
+                .await;
             Ok((id, false, true))
         }
         None => {

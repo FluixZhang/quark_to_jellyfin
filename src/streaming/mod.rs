@@ -641,11 +641,17 @@ fn rewrite_hls_playlist(body: &str, base_url: &str, item_id: &str, resolution: &
 
 /// Proxy a single HLS segment (.ts / .m4s / key) referenced by a rewritten Quark `.m3u8` playlist.
 /// Validates the segment host against `.quark.cn` (or the current `v2/play` host) to prevent SSRF.
+/// Automatically refreshes `v2/play` + `.m3u8` once on 401/403/412 (`auth_key` expiry), and tracks
+/// a lightweight `hls:{item_id}:{resolution}` entry in `active_streams`.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_quark_transcode_segment(
     state: Arc<AppState>,
     fid: &str,
+    item_id: &str,
+    item_name: &str,
     resolution: &str,
     seg_url: &str,
+    client_ip: String,
     req_headers: &HeaderMap,
     method: Method,
 ) -> Response {
@@ -671,34 +677,51 @@ pub async fn stream_quark_transcode_segment(
 
     let settings = state.settings_snapshot().await;
     let timeout = Duration::from_secs(settings.proxy_connect_timeout_secs.max(5));
-    let qcfg = state.quark.config_snapshot().await;
-    let mut up_headers = match QuarkDriver::build_download_headers(&qcfg, &[]) {
-        Ok(h) => h,
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("header error: {e}")).into_response();
-        }
-    };
-    if let Some(r) = req_headers.get(header::RANGE) {
-        up_headers.insert(header::RANGE, r.clone());
-    }
     let req_method = if method == Method::HEAD {
         reqwest::Method::HEAD
     } else {
         reqwest::Method::GET
     };
-    let resp = match tokio::time::timeout(
-        timeout,
-        state.http.request(req_method, seg_url).headers(up_headers).send(),
-    )
-    .await
-    {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            return (StatusCode::BAD_GATEWAY, format!("segment upstream error: {e}")).into_response();
+
+    let mut target_url = seg_url.to_string();
+    let mut attempt = 0u8;
+    let resp = loop {
+        attempt += 1;
+        let qcfg = state.quark.config_snapshot().await;
+        let mut up_headers = match QuarkDriver::build_download_headers(&qcfg, &[]) {
+            Ok(h) => h,
+            Err(e) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, format!("header error: {e}")).into_response();
+            }
+        };
+        if let Some(r) = req_headers.get(header::RANGE) {
+            up_headers.insert(header::RANGE, r.clone());
         }
-        Err(_) => {
-            return (StatusCode::GATEWAY_TIMEOUT, "segment upstream timeout").into_response();
+        let r = match tokio::time::timeout(
+            timeout,
+            state.http.request(req_method.clone(), &target_url).headers(up_headers).send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return (StatusCode::BAD_GATEWAY, format!("segment upstream error: {e}")).into_response();
+            }
+            Err(_) => {
+                return (StatusCode::GATEWAY_TIMEOUT, "segment upstream timeout").into_response();
+            }
+        };
+
+        let code = r.status().as_u16();
+        if (code == 401 || code == 403 || code == 412) && attempt == 1 {
+            tracing::warn!(fid = %fid, resolution = %resolution, status = code, "HLS segment {code}, refreshing v2/play & m3u8");
+            state.quark.invalidate_transcode_cache(fid).await;
+            if let Some(fresh_url) = refresh_hls_segment_url(&state, fid, resolution, &target_url, timeout).await {
+                target_url = fresh_url;
+                continue;
+            }
         }
+        break r;
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -729,7 +752,93 @@ pub async fn stream_quark_transcode_segment(
     let n = bytes.len() as u64;
     state.quark_rx_bytes.fetch_add(n, Ordering::Relaxed);
     state.proxy_tx_bytes.fetch_add(n, Ordering::Relaxed);
+
+    // Lightweight active stream tracking for HLS transcode playback
+    let hls_key = format!("hls:{item_id}:{resolution}");
+    let tc_size = state
+        .quark
+        .get_transcode_url(fid, resolution)
+        .await
+        .map(|t| t.size)
+        .unwrap_or(0);
+    let client_ua = req_headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let now = now_unix();
+    {
+        let mut guard = state.active_streams.write().await;
+        if let Some((info, _)) = guard.get_mut(&hls_key) {
+            info.bytes_sent = info.bytes_sent.saturating_add(n);
+            info.started_at = now;
+            if !client_ip.is_empty() && client_ip != "-" {
+                info.client_ip = client_ip;
+            }
+        } else {
+            let info = ActiveStreamInfo {
+                id: hls_key.clone(),
+                fid: fid.to_string(),
+                item_id: item_id.to_string(),
+                item_name: format!(
+                    "{item_name} [转码 · {} HLS]",
+                    crate::quark::resolution_label(resolution)
+                ),
+                user_id: "hls".to_string(),
+                client_ip,
+                range: Some("HLS".to_string()),
+                file_size: tc_size,
+                range_start: 0,
+                range_end: tc_size.saturating_sub(1),
+                user_agent: client_ua,
+                bytes_sent: n,
+                cached_bytes: 0,
+                cached_ranges: Vec::new(),
+                started_at: now,
+            };
+            guard.insert(hls_key, (info, None));
+        }
+    }
+
     (status, out_headers, Body::from(bytes)).into_response()
+}
+
+async fn refresh_hls_segment_url(
+    state: &Arc<AppState>,
+    fid: &str,
+    resolution: &str,
+    expired_seg_url: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let seg_name = reqwest::Url::parse(expired_seg_url)
+        .ok()
+        .and_then(|u| u.path_segments()?.next_back().map(|s| s.to_string()))?;
+    if seg_name.is_empty() {
+        return None;
+    }
+    let tc = state.quark.get_transcode_url(fid, resolution).await.ok()?;
+    let qcfg = state.quark.config_snapshot().await;
+    let headers = QuarkDriver::build_download_headers(&qcfg, &[]).ok()?;
+    let resp = tokio::time::timeout(timeout, state.http.get(&tc.url).headers(headers).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let playlist = tokio::time::timeout(timeout, resp.text()).await.ok()?.ok()?;
+    let base = reqwest::Url::parse(&tc.url).ok()?;
+    for line in playlist.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let abs = base.join(trimmed).ok()?;
+        if abs.path_segments().and_then(|mut s| s.next_back()) == Some(seg_name.as_str()) {
+            return Some(abs.to_string());
+        }
+    }
+    None
 }
 
 struct TrackedStream {
@@ -832,6 +941,11 @@ pub async fn stream_audio_transcode(
         .unwrap_or("")
         .to_string();
 
+    let existing_aac_idx = probe::probe_and_cache(&state, item_id, false)
+        .await
+        .ok()
+        .and_then(|(ps, _)| probe::preferred_aac_stream_index(&ps));
+
     let input_url = format!(
         "http://127.0.0.1:{}/Videos/{item_id}/stream?internal=1",
         state.listen_port
@@ -848,9 +962,25 @@ pub async fn stream_audio_transcode(
     if start_secs > 0.0 {
         cmd.arg("-ss").arg(format!("{start_secs:.3}"));
     }
-    cmd.arg("-i")
-        .arg(&input_url)
-        .args([
+    cmd.arg("-i").arg(&input_url);
+
+    let mode_label = if let Some(aac_idx) = existing_aac_idx {
+        // Source already has an AAC track: lossless remux with AAC promoted to default (near-zero CPU)
+        let a_map = format!("0:{aac_idx}");
+        tracing::info!(item_id = %item_id, aac_stream_index = aac_idx, "AAC track found; using lossless -c copy remux");
+        cmd.args([
+            "-map", "0:v:0",
+            "-map", &a_map,
+            "-map", "0:s?",
+            "-c", "copy",
+            "-disposition:a:0", "default",
+            "-f", "matroska",
+            "pipe:1",
+        ]);
+        "AAC 无损换序"
+    } else {
+        // No AAC track found: copy video & subtitles, transcode primary audio to AAC 2.0
+        cmd.args([
             "-map", "0:v:0",
             "-map", "0:a:0?",
             "-map", "0:s?",
@@ -862,6 +992,8 @@ pub async fn stream_audio_transcode(
             "-f", "matroska",
             "pipe:1",
         ]);
+        "AAC 音轨转码"
+    };
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -911,7 +1043,7 @@ pub async fn stream_audio_transcode(
         id: stream_id.clone(),
         fid: fid.to_string(),
         item_id: item_id.to_string(),
-        item_name: format!("{item_name} [AAC 音轨转码]"),
+        item_name: format!("{item_name} [{mode_label}]"),
         user_id: user_id.to_string(),
         client_ip,
         range: if start_secs > 0.0 {

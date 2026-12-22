@@ -19,6 +19,7 @@ pub const KEY_PROXY_CHUNK_SIZE_MB: &str = "streaming.proxy_chunk_size_mb";
 pub const KEY_PROXY_CHUNK_CONC: &str = "streaming.proxy_chunk_concurrency";
 pub const KEY_PROXY_CACHE_SIZE_MB: &str = "streaming.proxy_cache_size_mb";
 pub const KEY_PROXY_CACHE_IDLE_CLEAR_SECS: &str = "streaming.proxy_cache_idle_clear_secs";
+pub const KEY_PROXY_RATE_LIMIT_MBPS: &str = "streaming.proxy_rate_limit_mbps";
 pub const KEY_ENABLE_TRANSCODE_SOURCES: &str = "streaming.enable_transcode_sources";
 pub const KEY_ENABLE_AUDIO_TRANSCODE: &str = "streaming.enable_audio_transcode";
 pub const KEY_SCAN_INTERVAL: &str = "sync.scan_interval_secs";
@@ -111,6 +112,9 @@ pub async fn load_runtime_settings(
     }
     if let Some(v) = map.get(KEY_PROXY_CACHE_IDLE_CLEAR_SECS).and_then(|x| x.parse::<u64>().ok()) {
         s.proxy_cache_idle_clear_secs = v.clamp(0, 86400);
+    }
+    if let Some(v) = map.get(KEY_PROXY_RATE_LIMIT_MBPS).and_then(|x| x.parse::<u64>().ok()) {
+        s.proxy_rate_limit_mbps = v.clamp(0, 500);
     }
     if let Some(v) = map.get(KEY_ENABLE_TRANSCODE_SOURCES) {
         s.enable_transcode_sources = matches!(v.as_str(), "1" | "true" | "yes");

@@ -53,6 +53,19 @@ pub fn preferred_audio_stream_index(streams: &[ProbedStream]) -> Option<i64> {
     Some(audio[0].index)
 }
 
+/// Return the stream index of an existing AAC audio track (preferring <=2ch stereo),
+/// or `None` if the media file has no AAC audio track.
+pub fn preferred_aac_stream_index(streams: &[ProbedStream]) -> Option<i64> {
+    let aac: Vec<&ProbedStream> = streams
+        .iter()
+        .filter(|s| s.codec_type == "audio" && s.codec_name.eq_ignore_ascii_case("aac"))
+        .collect();
+    if let Some(s) = aac.iter().find(|s| s.channels.unwrap_or(0) <= 2) {
+        return Some(s.index);
+    }
+    aac.first().map(|s| s.index)
+}
+
 pub async fn load_cached_probe(
     pool: &SqlitePool,
     item_id: &str,
