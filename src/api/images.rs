@@ -41,25 +41,67 @@ async fn serve_image(state: &AppState, item_id: &str, image_type: &str, head_onl
     let item_id = norm_id.as_str();
     let kind = image_type.to_ascii_lowercase();
     let is_backdrop = kind == "backdrop" || kind == "thumb";
-    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT poster_source, backdrop_source FROM media_items WHERE id = ?",
-    )
-    .bind(item_id)
-    .fetch_optional(&state.db)
-    .await
-    .unwrap_or(None);
+    let row: Option<(Option<String>, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT poster_source, backdrop_source, season_id, series_id FROM media_items WHERE id = ?",
+        )
+        .bind(item_id)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap_or(None);
 
-    let Some((poster, backdrop)) = row else {
+    let Some((poster, backdrop, season_id, series_id)) = row else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let source = if is_backdrop { backdrop } else { poster };
-    let Some(source) = source else {
+
+    // Resolve image with inheritance:
+    // - Primary:  Episode -> Season -> Series; Season -> Series
+    // - Backdrop: Episode/Season -> Series
+    let mut resolved: Option<(String, String)> = if is_backdrop {
+        backdrop.map(|s| (item_id.to_string(), s))
+    } else {
+        poster.map(|s| (item_id.to_string(), s))
+    };
+
+    if resolved.is_none() && !is_backdrop {
+        if let Some(se_id) = season_id.as_deref().filter(|s| !s.is_empty() && *s != item_id) {
+            let p: Option<(Option<String>,)> =
+                sqlx::query_as("SELECT poster_source FROM media_items WHERE id = ?")
+                    .bind(se_id)
+                    .fetch_optional(&state.db)
+                    .await
+                    .unwrap_or(None);
+            if let Some((Some(src),)) = p {
+                resolved = Some((se_id.to_string(), src));
+            }
+        }
+    }
+
+    if resolved.is_none() {
+        if let Some(s_id) = series_id.as_deref().filter(|s| !s.is_empty() && *s != item_id) {
+            let p: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT poster_source, backdrop_source FROM media_items WHERE id = ?",
+            )
+            .bind(s_id)
+            .fetch_optional(&state.db)
+            .await
+            .unwrap_or(None);
+            if let Some((sp, sb)) = p {
+                let src = if is_backdrop { sb } else { sp };
+                if let Some(s) = src {
+                    resolved = Some((s_id.to_string(), s));
+                }
+            }
+        }
+    }
+
+    let Some((owner_id, source)) = resolved else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
     let cache_name = format!(
         "{}_{}.img",
-        item_id,
+        owner_id,
         if is_backdrop { "backdrop" } else { "primary" }
     );
     let cache_path = state.images_dir.join(&cache_name);

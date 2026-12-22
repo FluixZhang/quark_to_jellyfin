@@ -71,12 +71,30 @@ async fn views_impl(state: &AppState) -> Response {
     .into_response()
 }
 
+fn merge_query_pairs(pairs: Vec<(String, String)>) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = HashMap::new();
+    for (k, v) in pairs {
+        if let Some(existing) = map.get_mut(&k) {
+            if !existing.is_empty() && !v.is_empty() {
+                existing.push(',');
+                existing.push_str(&v);
+            } else if existing.is_empty() {
+                *existing = v;
+            }
+        } else {
+            map.insert(k, v);
+        }
+    }
+    map
+}
+
 pub async fn user_items(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(_user_id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
+    let query = merge_query_pairs(pairs);
     let auth = match require_auth(&state, &headers, &query).await {
         Ok(u) => u,
         Err(r) => return r,
@@ -87,8 +105,9 @@ pub async fn user_items(
 pub async fn items_no_user(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
+    let query = merge_query_pairs(pairs);
     let auth = match require_auth(&state, &headers, &query).await {
         Ok(u) => u,
         Err(r) => return r,
@@ -110,6 +129,16 @@ async fn query_items(
     let include_types = q_get(query, "IncludeItemTypes").filter(|s| !s.is_empty());
     let search_term = q_get(query, "SearchTerm").filter(|s| !s.is_empty());
     let filters = q_get(query, "Filters").filter(|s| !s.is_empty());
+
+    // Match Jellyfin: GET /Items?userId=... with no ParentId/Recursive/filter returns root library views
+    if parent_id.is_none()
+        && !recursive
+        && include_types.is_none()
+        && search_term.is_none()
+        && filters.is_none()
+    {
+        return views_impl(state).await;
+    }
     let start_index = q_i64(query, "StartIndex").unwrap_or(0).max(0);
     let limit = q_i64(query, "Limit").unwrap_or(100).clamp(1, 500);
     let sort_by = q_get(query, "SortBy").unwrap_or("SortName");
@@ -710,8 +739,9 @@ async fn hydrate_items_with_subs(
     single_subs: Option<&[MediaSubtitleRow]>,
 ) -> Vec<Value> {
     let sid = state.settings_snapshot().await.server_id;
-    let mut series_names: HashMap<String, String> = HashMap::new();
-    let mut season_names: HashMap<String, String> = HashMap::new();
+    type ParentMeta = (String, Option<String>, Option<String>);
+    let mut series_meta: HashMap<String, Option<ParentMeta>> = HashMap::new();
+    let mut season_meta: HashMap<String, Option<ParentMeta>> = HashMap::new();
     let mut out = Vec::with_capacity(rows.len());
 
     for r in rows {
@@ -723,45 +753,57 @@ async fn hydrate_items_with_subs(
                 .await
                 .unwrap_or(None);
 
-        let sname = if let Some(ref s_id) = r.series_id {
-            if let Some(n) = series_names.get(s_id) {
-                Some(n.clone())
+        let smeta: Option<ParentMeta> = if let Some(ref s_id) = r.series_id {
+            if let Some(cached) = series_meta.get(s_id) {
+                cached.clone()
             } else {
-                let n: Option<(String,)> =
-                    sqlx::query_as("SELECT name FROM media_items WHERE id = ?")
-                        .bind(s_id)
-                        .fetch_optional(&state.db)
-                        .await
-                        .unwrap_or(None);
-                let val = n.map(|x| x.0);
-                if let Some(ref v) = val {
-                    series_names.insert(s_id.clone(), v.clone());
-                }
+                let row: Option<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+                    "SELECT name, poster_source, backdrop_source, updated_at FROM media_items WHERE id = ?",
+                )
+                .bind(s_id)
+                .fetch_optional(&state.db)
+                .await
+                .unwrap_or(None);
+                let val = row.map(|(n, ps, bs, ts)| {
+                    (
+                        n,
+                        ps.map(|_| format!("p-{ts}")),
+                        bs.map(|_| format!("b-{ts}")),
+                    )
+                });
+                series_meta.insert(s_id.clone(), val.clone());
                 val
             }
         } else {
             None
         };
+        let sname = smeta.as_ref().map(|m| m.0.as_str());
 
-        let sename = if let Some(ref se_id) = r.season_id {
-            if let Some(n) = season_names.get(se_id) {
-                Some(n.clone())
+        let semeta: Option<ParentMeta> = if let Some(ref se_id) = r.season_id {
+            if let Some(cached) = season_meta.get(se_id) {
+                cached.clone()
             } else {
-                let n: Option<(String,)> =
-                    sqlx::query_as("SELECT name FROM media_items WHERE id = ?")
-                        .bind(se_id)
-                        .fetch_optional(&state.db)
-                        .await
-                        .unwrap_or(None);
-                let val = n.map(|x| x.0);
-                if let Some(ref v) = val {
-                    season_names.insert(se_id.clone(), v.clone());
-                }
+                let row: Option<(String, Option<String>, Option<String>, i64)> = sqlx::query_as(
+                    "SELECT name, poster_source, backdrop_source, updated_at FROM media_items WHERE id = ?",
+                )
+                .bind(se_id)
+                .fetch_optional(&state.db)
+                .await
+                .unwrap_or(None);
+                let val = row.map(|(n, ps, bs, ts)| {
+                    (
+                        n,
+                        ps.map(|_| format!("p-{ts}")),
+                        bs.map(|_| format!("b-{ts}")),
+                    )
+                });
+                season_meta.insert(se_id.clone(), val.clone());
                 val
             }
         } else {
             None
         };
+        let sename = semeta.as_ref().map(|m| m.0.as_str());
 
         let (child_count, unplayed_count) = if r.item_type == "Series" {
             let cc: i64 = sqlx::query_scalar(
@@ -804,17 +846,48 @@ async fn hydrate_items_with_subs(
         };
 
         let subs_slice = if rows.len() == 1 { single_subs } else { None };
-        out.push(item_dto(
+        let mut dto = item_dto(
             r,
             &sid,
             ud.as_ref(),
-            sname.as_deref(),
-            sename.as_deref(),
+            sname,
+            sename,
             subs_slice,
             token,
             child_count,
             unplayed_count,
-        ));
+        );
+        // Image tag inheritance matching serve_image():
+        // - Primary:  Episode -> Season -> Series; Season -> Series
+        // - Backdrop: Episode/Season -> Series
+        if matches!(r.item_type.as_str(), "Season" | "Episode") {
+            if let Some(obj) = dto.as_object_mut() {
+                let series_p = smeta.as_ref().and_then(|m| m.1.clone());
+                let series_b = smeta.as_ref().and_then(|m| m.2.clone());
+                let season_p = semeta.as_ref().and_then(|m| m.1.clone());
+                if let Some(ref sp) = series_p {
+                    obj.insert("SeriesPrimaryImageTag".into(), json!(sp));
+                }
+                if r.poster_source.is_none() {
+                    let inherited_p = if r.item_type == "Episode" {
+                        season_p.or(series_p)
+                    } else {
+                        series_p
+                    };
+                    if let Some(tag) = inherited_p {
+                        if let Some(it) = obj.get_mut("ImageTags").and_then(Value::as_object_mut) {
+                            it.insert("Primary".into(), json!(tag));
+                        }
+                    }
+                }
+                if r.backdrop_source.is_none() {
+                    if let Some(btag) = series_b {
+                        obj.insert("BackdropImageTags".into(), json!([btag]));
+                    }
+                }
+            }
+        }
+        out.push(dto);
     }
     out
 }
