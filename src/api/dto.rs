@@ -1,0 +1,558 @@
+use serde_json::{json, Map, Value};
+
+use crate::db::models::{LibraryRow, MediaItemRow, MediaSubtitleRow, UserDataRow};
+use crate::util::{normalize_jellyfin_date, unix_to_rfc3339};
+
+pub fn library_view_dto(lib: &LibraryRow, server_id: &str) -> Value {
+    json!({
+        "Id": lib.id,
+        "Name": lib.name,
+        "ServerId": server_id,
+        "Type": "CollectionFolder",
+        "CollectionType": lib.collection_type,
+        "IsFolder": true,
+        "Path": lib.quark_path,
+        "ImageTags": {},
+        "BackdropImageTags": [],
+        "LocationType": "FileSystem",
+        "UserData": {
+            "PlaybackPositionTicks": 0,
+            "PlayCount": 0,
+            "IsFavorite": false,
+            "Played": false
+        }
+    })
+}
+
+pub fn user_data_dto(ud: Option<&UserDataRow>, unplayed_count: Option<i64>) -> Value {
+    let mut map = Map::new();
+    match ud {
+        Some(u) => {
+            map.insert("PlaybackPositionTicks".into(), json!(u.playback_position_ticks));
+            map.insert("PlayCount".into(), json!(u.play_count));
+            map.insert("IsFavorite".into(), json!(u.is_favorite != 0));
+            map.insert("Played".into(), json!(u.played != 0));
+            if let Some(lp) = u.last_played_at {
+                map.insert("LastPlayedDate".into(), json!(unix_to_rfc3339(lp)));
+            }
+        }
+        None => {
+            map.insert("PlaybackPositionTicks".into(), json!(0));
+            map.insert("PlayCount".into(), json!(0));
+            map.insert("IsFavorite".into(), json!(false));
+            map.insert("Played".into(), json!(false));
+        }
+    }
+    if let Some(cnt) = unplayed_count {
+        map.insert("UnplayedItemCount".into(), json!(cnt));
+    }
+    Value::Object(map)
+}
+
+pub fn media_source_dto(
+    item: &MediaItemRow,
+    subtitles: &[MediaSubtitleRow],
+    token: Option<&str>,
+) -> Value {
+    media_source_dto_with_probe(item, subtitles, token, None)
+}
+
+pub fn media_source_dto_with_probe(
+    item: &MediaItemRow,
+    subtitles: &[MediaSubtitleRow],
+    token: Option<&str>,
+    probed: Option<&[crate::streaming::probe::ProbedStream]>,
+) -> Value {
+    let container = item.container.as_deref().unwrap_or("mp4");
+    let mut direct_url = format!(
+        "/Videos/{}/stream.{}?static=true&mediaSourceId={}",
+        item.id, container, item.id
+    );
+    if let Some(t) = token {
+        direct_url.push_str(&format!("&api_key={t}"));
+    }
+
+    let mut streams: Vec<Value> = Vec::new();
+    let mut default_audio_index: Option<i64> = None;
+    let mut next_ext_sub_idx: i64 = 0;
+
+    if let Some(pstreams) = probed.filter(|ps| !ps.is_empty()) {
+        default_audio_index = crate::streaming::probe::preferred_audio_stream_index(pstreams);
+        for ps in pstreams {
+            next_ext_sub_idx = next_ext_sub_idx.max(ps.index + 1);
+            match ps.codec_type.as_str() {
+                "video" => {
+                    let h = ps.height.or(item.video_height).unwrap_or(1080);
+                    let w = ps.width.or(item.video_width).unwrap_or(1920);
+                    streams.push(json!({
+                        "Type": "Video",
+                        "Index": ps.index,
+                        "Codec": ps.codec_name,
+                        "Width": w,
+                        "Height": h,
+                        "IsDefault": true,
+                        "IsExternal": false,
+                        "DisplayTitle": format!("{h}p ({})", ps.codec_name.to_uppercase())
+                    }));
+                }
+                "audio" => {
+                    let is_def = default_audio_index == Some(ps.index);
+                    let ch = ps.channels.unwrap_or(2);
+                    let sr = ps.sample_rate.as_deref().unwrap_or("");
+                    let ch_label = match ch {
+                        1 => "1.0",
+                        2 => "2.0",
+                        6 => "5.1",
+                        8 => "7.1",
+                        _ => "",
+                    };
+                    let mut parts = vec![ps.codec_name.to_uppercase()];
+                    if !ch_label.is_empty() {
+                        parts.push(ch_label.to_string());
+                    } else if ch > 0 {
+                        parts.push(format!("{ch}ch"));
+                    }
+                    if !sr.is_empty() {
+                        parts.push(format!("{sr}Hz"));
+                    }
+                    let mut aobj = serde_json::Map::new();
+                    aobj.insert("Type".into(), json!("Audio"));
+                    aobj.insert("Index".into(), json!(ps.index));
+                    aobj.insert("Codec".into(), json!(ps.codec_name));
+                    aobj.insert("Channels".into(), json!(ch));
+                    if let Ok(sr_num) = sr.parse::<i64>() {
+                        aobj.insert("SampleRate".into(), json!(sr_num));
+                    }
+                    if let Some(br) = ps.bit_rate {
+                        aobj.insert("BitRate".into(), json!(br));
+                    }
+                    if let Some(ref lang) = ps.language {
+                        aobj.insert("Language".into(), json!(lang));
+                    }
+                    let display = ps
+                        .title
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|t| format!("{t} · {}", parts.join(" ")))
+                        .unwrap_or_else(|| parts.join(" "));
+                    aobj.insert("Title".into(), json!(ps.title.clone().unwrap_or_else(|| display.clone())));
+                    aobj.insert("DisplayTitle".into(), json!(display));
+                    aobj.insert("IsDefault".into(), json!(is_def));
+                    aobj.insert("IsExternal".into(), json!(false));
+                    streams.push(Value::Object(aobj));
+                }
+                "subtitle" => {
+                    let lang = ps.language.clone().unwrap_or_else(|| "und".to_string());
+                    let display = ps
+                        .title
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| format!("{} ({})", lang.to_uppercase(), ps.codec_name.to_uppercase()));
+                    streams.push(json!({
+                        "Type": "Subtitle",
+                        "Index": ps.index,
+                        "Codec": ps.codec_name,
+                        "Language": lang,
+                        "Title": display,
+                        "DisplayTitle": display,
+                        "IsExternal": false,
+                        "IsDefault": ps.is_default,
+                        "DeliveryMethod": "Embed"
+                    }));
+                }
+                _ => {}
+            }
+        }
+    } else {
+        // Fallback synthetic video stream when ffprobe is unavailable or hasn't run yet
+        next_ext_sub_idx = 1;
+        streams.push(json!({
+            "Type": "Video",
+            "Index": 0,
+            "Codec": if container == "mkv" { "hevc" } else { "h264" },
+            "Width": item.video_width.unwrap_or(1920),
+            "Height": item.video_height.unwrap_or(1080),
+            "IsDefault": true,
+            "IsExternal": false,
+            "DisplayTitle": format!("{}p", item.video_height.unwrap_or(1080))
+        }));
+    }
+
+    for sub in subtitles {
+        let mut sub_url = format!(
+            "/Videos/{}/{}/Subtitles/{}/Stream.{}",
+            item.id, item.id, sub.stream_index, sub.codec
+        );
+        if let Some(t) = token {
+            sub_url.push_str(&format!("?api_key={t}"));
+        }
+        streams.push(json!({
+            "Type": "Subtitle",
+            "Index": next_ext_sub_idx.max(sub.stream_index),
+            "Codec": sub.codec,
+            "Language": sub.language.clone().unwrap_or_else(|| "und".to_string()),
+            "Title": sub.title.clone().unwrap_or_else(|| sub.file_name.clone()),
+            "DisplayTitle": sub.title.clone().unwrap_or_else(|| sub.file_name.clone()),
+            "IsExternal": true,
+            "IsDefault": sub.is_default != 0,
+            "DeliveryMethod": "External",
+            "DeliveryUrl": sub_url,
+            "SupportsExternalStream": true
+        }));
+        next_ext_sub_idx = next_ext_sub_idx.max(sub.stream_index) + 1;
+    }
+
+    let runtime_ticks = item.duration_ms * 10_000;
+    let mut map = Map::new();
+    map.insert("Id".into(), json!(item.id));
+    map.insert("Name".into(), json!(item.name));
+    map.insert("Type".into(), json!("Default"));
+    map.insert("Protocol".into(), json!("File"));
+    map.insert("Path".into(), json!(item.virtual_path));
+    map.insert("Container".into(), json!(container));
+    map.insert("Size".into(), json!(item.file_size));
+    if runtime_ticks > 0 {
+        map.insert("RunTimeTicks".into(), json!(runtime_ticks));
+    }
+    if let Some(aidx) = default_audio_index {
+        map.insert("DefaultAudioStreamIndex".into(), json!(aidx));
+    }
+    map.insert("SupportsDirectPlay".into(), json!(true));
+    map.insert("SupportsDirectStream".into(), json!(true));
+    map.insert("SupportsTranscoding".into(), json!(false));
+    map.insert("SupportsProbing".into(), json!(true));
+    map.insert("IsRemote".into(), json!(false));
+    map.insert("IsInfiniteStream".into(), json!(false));
+    map.insert("RequiresOpening".into(), json!(false));
+    map.insert("RequiresClosing".into(), json!(false));
+    map.insert("RequiresLooping".into(), json!(false));
+    map.insert("AddApiKeyToDirectStreamUrl".into(), json!(false));
+    map.insert("DirectStreamUrl".into(), json!(direct_url));
+    map.insert("MediaStreams".into(), json!(streams));
+    map.insert("MediaAttachments".into(), json!([]));
+    map.insert("Formats".into(), json!([]));
+    map.insert("RequiredHttpHeaders".into(), json!({}));
+    map.insert("ETag".into(), json!(item.id));
+    Value::Object(map)
+}
+
+pub fn transcode_media_source_dto(
+    item: &MediaItemRow,
+    subtitles: &[MediaSubtitleRow],
+    tc: &crate::quark::TranscodeStream,
+    token: Option<&str>,
+) -> Value {
+    let source_id = format!("{}__tc_{}", item.id, tc.resolution);
+    let is_hls = tc
+        .url
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .ends_with(".m3u8");
+    let container = if is_hls { "m3u8" } else { "mp4" };
+    let mut direct_url = format!(
+        "/Videos/{}/stream.{}?static=true&mediaSourceId={}",
+        item.id, container, source_id
+    );
+    if let Some(t) = token {
+        direct_url.push_str(&format!("&api_key={t}"));
+    }
+
+    let height = tc.height.unwrap_or(match tc.resolution.as_str() {
+        "4k" => 2160,
+        "2k" => 1440,
+        "super" => 1080,
+        "high" => 720,
+        "normal" => 480,
+        _ => 360,
+    });
+    let width = tc.width.unwrap_or(height * 16 / 9);
+
+    let mut streams: Vec<Value> = Vec::new();
+    streams.push(json!({
+        "Type": "Video",
+        "Index": 0,
+        "Codec": "h264",
+        "Width": width,
+        "Height": height,
+        "IsDefault": true,
+        "IsExternal": false,
+        "DisplayTitle": format!("{} ({})", tc.label, format!("{height}p"))
+    }));
+
+    for sub in subtitles {
+        let mut sub_url = format!(
+            "/Videos/{}/{}/Subtitles/{}/Stream.{}",
+            item.id, source_id, sub.stream_index, sub.codec
+        );
+        if let Some(t) = token {
+            sub_url.push_str(&format!("?api_key={t}"));
+        }
+        streams.push(json!({
+            "Type": "Subtitle",
+            "Index": sub.stream_index,
+            "Codec": sub.codec,
+            "Language": sub.language.clone().unwrap_or_else(|| "und".to_string()),
+            "Title": sub.title.clone().unwrap_or_else(|| sub.file_name.clone()),
+            "DisplayTitle": sub.title.clone().unwrap_or_else(|| sub.file_name.clone()),
+            "IsExternal": true,
+            "IsDefault": sub.is_default != 0,
+            "DeliveryMethod": "External",
+            "DeliveryUrl": sub_url,
+            "SupportsExternalStream": true
+        }));
+    }
+
+    let runtime_ticks = item.duration_ms * 10_000;
+    let mut map = Map::new();
+    map.insert("Id".into(), json!(source_id));
+    map.insert("Name".into(), json!(format!("转码 · {} - {}", tc.label, item.name)));
+    map.insert("Type".into(), json!("Default"));
+    map.insert("Protocol".into(), json!("File"));
+    map.insert("Path".into(), json!(item.virtual_path));
+    map.insert("Container".into(), json!(container));
+    if tc.size > 0 {
+        map.insert("Size".into(), json!(tc.size));
+    }
+    if runtime_ticks > 0 {
+        map.insert("RunTimeTicks".into(), json!(runtime_ticks));
+    }
+    map.insert("SupportsDirectPlay".into(), json!(true));
+    map.insert("SupportsDirectStream".into(), json!(true));
+    map.insert("SupportsTranscoding".into(), json!(false));
+    map.insert("SupportsProbing".into(), json!(true));
+    map.insert("IsRemote".into(), json!(false));
+    map.insert("IsInfiniteStream".into(), json!(false));
+    map.insert("RequiresOpening".into(), json!(false));
+    map.insert("RequiresClosing".into(), json!(false));
+    map.insert("RequiresLooping".into(), json!(false));
+    map.insert("AddApiKeyToDirectStreamUrl".into(), json!(false));
+    map.insert("DirectStreamUrl".into(), json!(direct_url));
+    map.insert("MediaStreams".into(), json!(streams));
+    map.insert("MediaAttachments".into(), json!([]));
+    map.insert("Formats".into(), json!([]));
+    map.insert("RequiredHttpHeaders".into(), json!({}));
+    map.insert("ETag".into(), json!(source_id));
+    Value::Object(map)
+}
+
+pub fn audio_transcode_media_source_dto(
+    item: &MediaItemRow,
+    subtitles: &[MediaSubtitleRow],
+    token: Option<&str>,
+) -> Value {
+    let source_id = format!("{}__aac", item.id);
+    let container = "mkv";
+    let mut direct_url = format!(
+        "/Videos/{}/stream.{}?static=true&mediaSourceId={}",
+        item.id, container, source_id
+    );
+    if let Some(t) = token {
+        direct_url.push_str(&format!("&api_key={t}"));
+    }
+
+    let mut streams: Vec<Value> = Vec::new();
+    streams.push(json!({
+        "Type": "Video",
+        "Index": 0,
+        "Codec": if item.container.as_deref() == Some("mkv") { "hevc" } else { "h264" },
+        "Width": item.video_width.unwrap_or(1920),
+        "Height": item.video_height.unwrap_or(1080),
+        "IsDefault": true,
+        "IsExternal": false,
+        "DisplayTitle": format!("{}p (视频直拷)", item.video_height.unwrap_or(1080))
+    }));
+    streams.push(json!({
+        "Type": "Audio",
+        "Index": 1,
+        "Codec": "aac",
+        "Channels": 2,
+        "SampleRate": 48000,
+        "IsDefault": true,
+        "IsExternal": false,
+        "DisplayTitle": "AAC 2.0 (服务端转码)"
+    }));
+
+    for sub in subtitles {
+        let mut sub_url = format!(
+            "/Videos/{}/{}/Subtitles/{}/Stream.{}",
+            item.id, source_id, sub.stream_index, sub.codec
+        );
+        if let Some(t) = token {
+            sub_url.push_str(&format!("?api_key={t}"));
+        }
+        streams.push(json!({
+            "Type": "Subtitle",
+            "Index": sub.stream_index,
+            "Codec": sub.codec,
+            "Language": sub.language.clone().unwrap_or_else(|| "und".to_string()),
+            "Title": sub.title.clone().unwrap_or_else(|| sub.file_name.clone()),
+            "DisplayTitle": sub.title.clone().unwrap_or_else(|| sub.file_name.clone()),
+            "IsExternal": true,
+            "IsDefault": sub.is_default != 0,
+            "DeliveryMethod": "External",
+            "DeliveryUrl": sub_url,
+            "SupportsExternalStream": true
+        }));
+    }
+
+    let runtime_ticks = item.duration_ms * 10_000;
+    let mut map = Map::new();
+    map.insert("Id".into(), json!(source_id));
+    map.insert("Name".into(), json!(format!("原画 · AAC 兼容 - {}", item.name)));
+    map.insert("Type".into(), json!("Default"));
+    map.insert("Protocol".into(), json!("File"));
+    map.insert("Path".into(), json!(item.virtual_path));
+    map.insert("Container".into(), json!(container));
+    if item.file_size > 0 {
+        map.insert("Size".into(), json!(item.file_size));
+    }
+    if runtime_ticks > 0 {
+        map.insert("RunTimeTicks".into(), json!(runtime_ticks));
+    }
+    map.insert("SupportsDirectPlay".into(), json!(true));
+    map.insert("SupportsDirectStream".into(), json!(true));
+    map.insert("SupportsTranscoding".into(), json!(false));
+    map.insert("SupportsProbing".into(), json!(true));
+    map.insert("IsRemote".into(), json!(false));
+    map.insert("IsInfiniteStream".into(), json!(false));
+    map.insert("RequiresOpening".into(), json!(false));
+    map.insert("RequiresClosing".into(), json!(false));
+    map.insert("RequiresLooping".into(), json!(false));
+    map.insert("AddApiKeyToDirectStreamUrl".into(), json!(false));
+    map.insert("DirectStreamUrl".into(), json!(direct_url));
+    map.insert("MediaStreams".into(), json!(streams));
+    map.insert("MediaAttachments".into(), json!([]));
+    map.insert("Formats".into(), json!([]));
+    map.insert("RequiredHttpHeaders".into(), json!({}));
+    map.insert("ETag".into(), json!(source_id));
+    Value::Object(map)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn item_dto(
+    item: &MediaItemRow,
+    server_id: &str,
+    ud: Option<&UserDataRow>,
+    series_name: Option<&str>,
+    season_name: Option<&str>,
+    subtitles: Option<&[MediaSubtitleRow]>,
+    token: Option<&str>,
+    child_count: Option<i64>,
+    unplayed_count: Option<i64>,
+) -> Value {
+    let is_folder = matches!(item.item_type.as_str(), "Folder" | "Series" | "Season");
+    let mut map = Map::new();
+    map.insert("Id".into(), json!(item.id));
+    map.insert("Name".into(), json!(item.name));
+    map.insert("SortName".into(), json!(item.sort_name));
+    map.insert("ServerId".into(), json!(server_id));
+    map.insert("Type".into(), json!(item.item_type));
+    map.insert("IsFolder".into(), json!(is_folder));
+    map.insert("Path".into(), json!(item.virtual_path));
+    map.insert("LocationType".into(), json!("FileSystem"));
+    map.insert("DateCreated".into(), json!(unix_to_rfc3339(item.created_at)));
+
+    if let Some(pid) = &item.parent_id {
+        map.insert("ParentId".into(), json!(pid));
+    }
+    if let Some(orig) = &item.original_title {
+        map.insert("OriginalTitle".into(), json!(orig));
+    }
+    if let Some(ov) = &item.overview {
+        map.insert("Overview".into(), json!(ov));
+    }
+    if let Some(y) = item.year {
+        map.insert("ProductionYear".into(), json!(y));
+    }
+    if let Some(pd) = item.premiere_date.as_deref().and_then(normalize_jellyfin_date) {
+        map.insert("PremiereDate".into(), json!(pd));
+    }
+    if !is_folder {
+        map.insert("MediaType".into(), json!("Video"));
+        map.insert("VideoType".into(), json!("VideoFile"));
+        if let Some(c) = &item.container {
+            map.insert("Container".into(), json!(c));
+        }
+        if item.duration_ms > 0 {
+            map.insert("RunTimeTicks".into(), json!(item.duration_ms * 10_000));
+        }
+        map.insert("CanDownload".into(), json!(true));
+        map.insert("CanDelete".into(), json!(false));
+    }
+
+    if item.item_type == "Episode" {
+        if let Some(sn) = item.season_number {
+            map.insert("ParentIndexNumber".into(), json!(sn));
+        }
+        if let Some(en) = item.episode_number {
+            map.insert("IndexNumber".into(), json!(en));
+        }
+        if let Some(ee) = item.episode_end_number {
+            map.insert("IndexNumberEnd".into(), json!(ee));
+        }
+        if let Some(sid) = &item.series_id {
+            map.insert("SeriesId".into(), json!(sid));
+        }
+        if let Some(seid) = &item.season_id {
+            map.insert("SeasonId".into(), json!(seid));
+        }
+        if let Some(sname) = series_name {
+            map.insert("SeriesName".into(), json!(sname));
+        }
+        if let Some(sename) = season_name {
+            map.insert("SeasonName".into(), json!(sename));
+        }
+    } else if item.item_type == "Season" {
+        if let Some(sn) = item.season_number {
+            map.insert("IndexNumber".into(), json!(sn));
+        }
+        if let Some(sid) = &item.series_id {
+            map.insert("SeriesId".into(), json!(sid));
+        }
+        if let Some(sname) = series_name {
+            map.insert("SeriesName".into(), json!(sname));
+        }
+    }
+
+    if let Some(cc) = child_count {
+        map.insert("ChildCount".into(), json!(cc));
+        map.insert("RecursiveItemCount".into(), json!(cc));
+    }
+
+    let mut image_tags = Map::new();
+    if item.poster_source.is_some() {
+        image_tags.insert("Primary".into(), json!(format!("p-{}", item.updated_at)));
+    }
+    map.insert("ImageTags".into(), Value::Object(image_tags));
+
+    let backdrop_tags: Vec<Value> = if item.backdrop_source.is_some() {
+        vec![json!(format!("b-{}", item.updated_at))]
+    } else {
+        vec![]
+    };
+    map.insert("BackdropImageTags".into(), Value::Array(backdrop_tags));
+
+    let mut provider_ids = Map::new();
+    if let Some(t) = &item.tmdb_id {
+        provider_ids.insert("Tmdb".into(), json!(t));
+    }
+    if let Some(i) = &item.imdb_id {
+        provider_ids.insert("Imdb".into(), json!(i));
+    }
+    map.insert("ProviderIds".into(), Value::Object(provider_ids));
+
+    map.insert("UserData".into(), user_data_dto(ud, unplayed_count));
+
+    if !is_folder {
+        let subs = subtitles.unwrap_or(&[]);
+        map.insert(
+            "MediaSources".into(),
+            json!([media_source_dto(item, subs, token)]),
+        );
+    }
+
+    Value::Object(map)
+}

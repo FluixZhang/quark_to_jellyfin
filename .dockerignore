@@ -1,0 +1,11 @@
+.git
+.gitignore
+target
+data
+cookie.txt
+config.toml
+admin/node_modules
+admin/dist
+jellyfin-rs
+r_out.txt
+DESIGN_AND_PLAN.md

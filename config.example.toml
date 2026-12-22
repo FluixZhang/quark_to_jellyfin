@@ -1,0 +1,10 @@
+[server]
+host = "0.0.0.0"
+port = 8096
+server_name = "Quark Jellyfin"
+data_dir = "./data"
+
+[auth]
+# Only used on first boot when no users exist in SQLite.
+username = "admin"
+password = "change-me"

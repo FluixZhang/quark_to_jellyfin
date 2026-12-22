@@ -1,0 +1,11 @@
+/target
+/data
+/cookie.txt
+/r_out.txt
+/config.toml
+/jellyfin-rs
+/admin/node_modules
+/admin/dist
+*.db
+*.db-shm
+*.db-wal

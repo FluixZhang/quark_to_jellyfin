@@ -1,0 +1,16 @@
+services:
+  quark-to-jellyfin:
+    image: fluix0/quark-to-jellyfin:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: quark-to-jellyfin
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - QTJ_HOST=0.0.0.0
+      - QTJ_PORT=8096
+      - QTJ_DATA_DIR=/app/data
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./data:/app/data
