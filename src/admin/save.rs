@@ -6,16 +6,148 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::api::auth::require_admin;
 use crate::db::models::{LibraryRow, SaveTaskRow};
 use crate::library::scanner::spawn_sync;
+use crate::quark::client::SaveDiffResult;
 use crate::quark::parse_share_link;
 use crate::state::AppState;
 use crate::tasks::{fail_task, finish_task, log_task, start_task};
 use crate::util::{new_id, now_unix};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceTarget {
+    #[serde(default = "default_root_fid")]
+    pub pdir_fid: String,
+    pub fid: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub dir: bool,
+}
+
+fn default_root_fid() -> String {
+    "0".to_string()
+}
+
+fn parse_task_targets(raw: Option<&str>) -> Vec<SourceTarget> {
+    raw.and_then(|s| serde_json::from_str::<Vec<SourceTarget>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| !t.fid.trim().is_empty())
+        .collect()
+}
+
+fn normalize_targets(
+    raw: Option<Vec<SourceTarget>>,
+    fallback_pdir: &str,
+    fallback_fids: Option<&[String]>,
+) -> Vec<SourceTarget> {
+    let mut out: Vec<SourceTarget> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(list) = raw {
+        for mut t in list {
+            t.fid = t.fid.trim().to_string();
+            if t.fid.is_empty() || !seen.insert(t.fid.clone()) {
+                continue;
+            }
+            if t.pdir_fid.trim().is_empty() {
+                t.pdir_fid = "0".to_string();
+            }
+            out.push(t);
+        }
+        return out;
+    }
+    if let Some(fids) = fallback_fids {
+        for f in fids {
+            let f = f.trim();
+            if f.is_empty() || !seen.insert(f.to_string()) {
+                continue;
+            }
+            out.push(SourceTarget {
+                pdir_fid: if fallback_pdir.trim().is_empty() {
+                    "0".to_string()
+                } else {
+                    fallback_pdir.to_string()
+                },
+                fid: f.to_string(),
+                name: String::new(),
+                path: String::new(),
+                dir: false,
+            });
+        }
+    }
+    out
+}
+
+fn task_to_json(task: &SaveTaskRow) -> serde_json::Value {
+    let mut val = serde_json::to_value(task).unwrap_or_else(|_| json!({}));
+    let targets = parse_task_targets(task.source_targets_json.as_deref());
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("source_targets".to_string(), json!(targets));
+    }
+    val
+}
+
+async fn execute_save_targets(
+    state: &Arc<AppState>,
+    pwd_id: &str,
+    passcode: &str,
+    targets: &[SourceTarget],
+    fallback_pdir: &str,
+    target_fid: &str,
+) -> anyhow::Result<SaveDiffResult> {
+    if targets.is_empty() {
+        return state
+            .quark
+            .save_share_diff(pwd_id, passcode, fallback_pdir, target_fid, None)
+            .await;
+    }
+
+    // Group selected items by their parent folder (`pdir_fid`), preserving selection order.
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for t in targets {
+        let pdir = if t.pdir_fid.trim().is_empty() {
+            "0".to_string()
+        } else {
+            t.pdir_fid.clone()
+        };
+        if let Some((_, list)) = groups.iter_mut().find(|(p, _)| *p == pdir) {
+            list.push(t.fid.clone());
+        } else {
+            groups.push((pdir, vec![t.fid.clone()]));
+        }
+    }
+
+    let mut total = SaveDiffResult {
+        saved: 0,
+        skipped: 0,
+        title: String::new(),
+        saved_paths: Vec::new(),
+        skipped_paths: Vec::new(),
+    };
+
+    for (pdir, fids) in groups {
+        let diff = state
+            .quark
+            .save_share_diff(pwd_id, passcode, &pdir, target_fid, Some(&fids))
+            .await?;
+        total.saved += diff.saved;
+        total.skipped += diff.skipped;
+        if total.title.is_empty() && !diff.title.is_empty() {
+            total.title = diff.title;
+        }
+        total.saved_paths.extend(diff.saved_paths);
+        total.skipped_paths.extend(diff.skipped_paths);
+    }
+
+    Ok(total)
+}
 
 fn join_display_path(base: &str, rel: &str) -> String {
     let b = base.trim().trim_end_matches('/');
@@ -118,6 +250,7 @@ pub struct ExecuteSaveReq {
     pub passcode: Option<String>,
     pub pdir_fid: Option<String>,
     pub fid_list: Option<Vec<String>>,
+    pub source_targets: Option<Vec<SourceTarget>>,
     pub target_fid: String,
     pub target_path: Option<String>,
     pub library_id: Option<String>,
@@ -151,6 +284,7 @@ pub async fn execute_save(
         .unwrap_or(extracted_pwd);
 
     let pdir = req.pdir_fid.as_deref().unwrap_or("0");
+    let targets = normalize_targets(req.source_targets, pdir, req.fid_list.as_deref());
     let target_fid = req.target_fid.trim();
     if target_fid.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "请选择目标目录" }))).into_response();
@@ -158,11 +292,28 @@ pub async fn execute_save(
     let target_path = req.target_path.clone().unwrap_or_else(|| "/".to_string());
 
     let bg_tid = start_task(&state, "save", format!("转存分享 {pwd_id} → {target_path}"), "manual", 1).await;
-    let diff = match state
-        .quark
-        .save_share_diff(&pwd_id, &passcode, pdir, target_fid, req.fid_list.as_deref())
-        .await
-    {
+    if !targets.is_empty() {
+        let names: Vec<String> = targets
+            .iter()
+            .map(|t| {
+                if !t.path.is_empty() {
+                    t.path.clone()
+                } else if !t.name.is_empty() {
+                    t.name.clone()
+                } else {
+                    t.fid.clone()
+                }
+            })
+            .collect();
+        log_task(
+            &state,
+            &bg_tid,
+            "info",
+            format!("已选源项 ({}): {}", names.len(), names.join(", ")),
+        )
+        .await;
+    }
+    let diff = match execute_save_targets(&state, &pwd_id, &passcode, &targets, pdir, target_fid).await {
         Ok(v) => v,
         Err(e) => {
             fail_task(&state, &bg_tid, e.to_string()).await;
@@ -190,7 +341,7 @@ pub async fn execute_save(
     }
     finish_task(&state, &bg_tid, format!("新增 {saved}, 跳过 {skipped}")).await;
 
-    let mut created_task: Option<SaveTaskRow> = None;
+    let mut created_task: Option<serde_json::Value> = None;
     if req.save_as_task.unwrap_or(false) {
         let now = now_unix();
         let tid = new_id();
@@ -203,12 +354,17 @@ pub async fn execute_save(
             .unwrap_or_else(|| if title.is_empty() { pwd_id.clone() } else { title.clone() });
         let interval = req.interval_secs.unwrap_or(3600).max(0);
         let msg = format!("首次转存: 新增 {saved}, 跳过 {skipped}");
+        let targets_json = if targets.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&targets).ok()
+        };
         let _ = sqlx::query(
             "INSERT INTO save_tasks (
-                id, name, share_url, pwd_id, passcode, target_fid, target_path,
+                id, name, share_url, pwd_id, passcode, target_fid, target_path, source_targets_json,
                 library_id, auto_sync, enabled, interval_secs,
                 last_run_at, last_status, last_message, last_saved_count, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'ok', ?, ?, ?, ?)",
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'ok', ?, ?, ?, ?)",
         )
         .bind(&tid)
         .bind(&name)
@@ -217,6 +373,7 @@ pub async fn execute_save(
         .bind(&passcode)
         .bind(target_fid)
         .bind(&target_path)
+        .bind(&targets_json)
         .bind(req.library_id.as_deref().filter(|s| !s.is_empty()))
         .bind(if auto_sync { 1 } else { 0 })
         .bind(interval)
@@ -227,11 +384,12 @@ pub async fn execute_save(
         .bind(now)
         .execute(&state.db)
         .await;
-        created_task = sqlx::query_as("SELECT * FROM save_tasks WHERE id = ?")
+        created_task = sqlx::query_as::<_, SaveTaskRow>("SELECT * FROM save_tasks WHERE id = ?")
             .bind(&tid)
             .fetch_optional(&state.db)
             .await
-            .unwrap_or(None);
+            .unwrap_or(None)
+            .map(|r| task_to_json(&r));
     }
 
     state
@@ -266,7 +424,8 @@ pub async fn list_save_tasks(
             .fetch_all(&state.db)
             .await
             .unwrap_or_default();
-    Json(json!({ "tasks": tasks })).into_response()
+    let out: Vec<serde_json::Value> = tasks.iter().map(task_to_json).collect();
+    Json(json!({ "tasks": out })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -275,6 +434,10 @@ pub struct UpdateSaveTaskReq {
     pub enabled: Option<bool>,
     pub auto_sync: Option<bool>,
     pub interval_secs: Option<i64>,
+    pub source_targets: Option<Vec<SourceTarget>>,
+    pub target_fid: Option<String>,
+    pub target_path: Option<String>,
+    pub library_id: Option<String>,
 }
 
 pub async fn update_save_task(
@@ -307,19 +470,47 @@ pub async fn update_save_task(
     if let Some(i) = req.interval_secs {
         task.interval_secs = i.max(0);
     }
+    if let Some(st) = req.source_targets {
+        let normalized = normalize_targets(Some(st), "0", None);
+        task.source_targets_json = if normalized.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&normalized).ok()
+        };
+    }
+    if let Some(tf) = req.target_fid.filter(|s| !s.trim().is_empty()) {
+        task.target_fid = tf.trim().to_string();
+    }
+    if let Some(tp) = req.target_path.filter(|s| !s.trim().is_empty()) {
+        task.target_path = tp.trim().to_string();
+    }
+    if let Some(lid) = req.library_id {
+        let trimmed = lid.trim();
+        task.library_id = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
     task.updated_at = now_unix();
     let _ = sqlx::query(
-        "UPDATE save_tasks SET name=?, enabled=?, auto_sync=?, interval_secs=?, updated_at=? WHERE id=?",
+        "UPDATE save_tasks
+         SET name=?, enabled=?, auto_sync=?, interval_secs=?, source_targets_json=?, target_fid=?, target_path=?, library_id=?, updated_at=?
+         WHERE id=?",
     )
     .bind(&task.name)
     .bind(task.enabled)
     .bind(task.auto_sync)
     .bind(task.interval_secs)
+    .bind(&task.source_targets_json)
+    .bind(&task.target_fid)
+    .bind(&task.target_path)
+    .bind(&task.library_id)
     .bind(task.updated_at)
     .bind(&id)
     .execute(&state.db)
     .await;
-    Json(json!({ "task": task })).into_response()
+    Json(json!({ "task": task_to_json(&task) })).into_response()
 }
 
 pub async fn delete_save_task(
@@ -373,10 +564,37 @@ async fn execute_task_row(
 ) -> anyhow::Result<(usize, usize, Option<String>)> {
     let now = now_unix();
     let bg_tid = start_task(&state, "save", format!("追更「{}」", task.name), "schedule", 1).await;
-    let res = state
-        .quark
-        .save_share_diff(&task.pwd_id, &task.passcode, "0", &task.target_fid, None)
+    let targets = parse_task_targets(task.source_targets_json.as_deref());
+    if !targets.is_empty() {
+        let names: Vec<String> = targets
+            .iter()
+            .map(|t| {
+                if !t.path.is_empty() {
+                    t.path.clone()
+                } else if !t.name.is_empty() {
+                    t.name.clone()
+                } else {
+                    t.fid.clone()
+                }
+            })
+            .collect();
+        log_task(
+            &state,
+            &bg_tid,
+            "info",
+            format!("监控源项 ({}): {}", names.len(), names.join(", ")),
+        )
         .await;
+    }
+    let res = execute_save_targets(
+        &state,
+        &task.pwd_id,
+        &task.passcode,
+        &targets,
+        "0",
+        &task.target_fid,
+    )
+    .await;
 
     match res {
         Ok(diff) => {

@@ -49,6 +49,9 @@ pub async fn init_db(db_path: &Path, bootstrap: &BootstrapConfig) -> anyhow::Res
     let _ = sqlx::query("ALTER TABLE api_keys ADD COLUMN key_raw TEXT")
         .execute(&pool)
         .await;
+    let _ = sqlx::query("ALTER TABLE save_tasks ADD COLUMN source_targets_json TEXT")
+        .execute(&pool)
+        .await;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS media_probe_cache (

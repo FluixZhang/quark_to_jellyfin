@@ -35,6 +35,7 @@ const TYPE_META = {
 export default function Libraries({ toast, onNavigate }) {
   const [libs, setLibs] = useState([])
   const [stats, setStats] = useState(null)
+  const [browseStats, setBrowseStats] = useState(null)
 
   // Default subtitle language (configured in Settings)
   const [defaultOsLangs, setDefaultOsLangs] = useState('zh-cn,zh-tw,en')
@@ -99,8 +100,16 @@ export default function Libraries({ toast, onNavigate }) {
       if (lf) params.set('library_id', lf)
       if (tf) params.set('type', tf)
       if (sf) params.set('status', sf)
-      const r = await api(`/admin/api/items?${params.toString()}`)
+      const statParams = new URLSearchParams()
+      if (lf) statParams.set('library_id', lf)
+      if (tf) statParams.set('type', tf)
+      const statQs = statParams.toString()
+      const [r, sr] = await Promise.all([
+        api(`/admin/api/items?${params.toString()}`),
+        api(`/admin/api/metadata/stats${statQs ? `?${statQs}` : ''}`),
+      ])
       setItems(r.items || [])
+      setBrowseStats(sr)
     } catch (e) {
       toast(e.message, true)
     } finally {
@@ -630,15 +639,17 @@ export default function Libraries({ toast, onNavigate }) {
           </div>
         </div>
 
-        {stats && (
+        {(browseStats || stats) && (() => {
+          const curStats = browseStats || stats
+          return (
           <div className="flex flex-wrap gap-1.5">
             {[
-              ['', `全部 ${stats.total}`],
-              ['matched', `已匹配 ${stats.matched}`],
-              ['unmatched', `未匹配 ${stats.unmatched}`],
-              ['pending', `待刮削 ${stats.pending}`],
-              ['failed', `失败 ${stats.failed}`],
-              ['locked', `已锁定 ${stats.locked}`],
+              ['', `全部 ${curStats.total}`],
+              ['matched', `已匹配 ${curStats.matched}`],
+              ['unmatched', `未匹配 ${curStats.unmatched}`],
+              ['pending', `待刮削 ${curStats.pending}`],
+              ['failed', `失败 ${curStats.failed}`],
+              ['locked', `已锁定 ${curStats.locked}`],
             ].map(([val, label]) => (
               <button
                 key={val}
@@ -651,7 +662,8 @@ export default function Libraries({ toast, onNavigate }) {
               </button>
             ))}
           </div>
-        )}
+          )
+        })()}
 
         <div className="flex flex-wrap items-center gap-2">
           <form onSubmit={(e) => { e.preventDefault(); loadItems() }} className="flex min-w-[200px] flex-1 gap-1.5">
@@ -822,24 +834,37 @@ export default function Libraries({ toast, onNavigate }) {
               <div
                 key={l.id}
                 onClick={() => openBrowse({ libFilter: l.id })}
-                className="card flex cursor-pointer flex-col justify-between gap-4 transition hover:border-white/[0.16]"
+                className="group card flex cursor-pointer flex-col justify-between gap-3.5 overflow-hidden p-0 transition hover:border-white/[0.16]"
               >
                 <div>
-                  <div className="flex items-center gap-3">
-                    <div className="rounded-xl bg-white/[0.05] p-2.5 text-violet-400">
-                      <Icon className="h-5 w-5" />
+                  <div className="relative aspect-video w-full overflow-hidden border-b border-white/[0.06] bg-zinc-950/90">
+                    {l.image_tag ? (
+                      <img
+                        src={`/Items/${l.id}/Images/Primary?tag=${encodeURIComponent(l.image_tag)}`}
+                        alt={l.name}
+                        loading="lazy"
+                        className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-zinc-900 to-zinc-950 text-zinc-600">
+                        <Icon className="h-9 w-9 text-violet-400/60" />
+                        <span className="text-[11px] text-zinc-500">暂无封面（刮削后自动拼图）</span>
+                      </div>
+                    )}
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/75 via-black/30 to-transparent" />
+                    <div className="absolute left-3 top-2.5">
+                      <Badge tone={tm.tone}>{tm.label}</Badge>
                     </div>
-                    <div>
-                      <h3 className="font-semibold">{l.name}</h3>
-                      <Badge tone={tm.tone} className="mt-1">{tm.label}</Badge>
+                    <div className="absolute inset-x-3 bottom-2 flex items-end justify-between gap-2">
+                      <h3 className="truncate text-base font-semibold text-white drop-shadow">{l.name}</h3>
                     </div>
                   </div>
-                  <div className="mt-3 space-y-1 text-xs text-zinc-400">
-                    <div className="truncate font-mono text-zinc-300">{l.quark_path}</div>
+                  <div className="space-y-1 px-4 pt-3 text-xs text-zinc-400">
+                    <div className="truncate font-mono text-zinc-300" title={l.quark_path}>{l.quark_path}</div>
                     <div>上次扫描：{formatTime(l.last_scanned_at)}</div>
                   </div>
                 </div>
-                <div className="flex items-center gap-2 border-t border-white/[0.07] pt-3">
+                <div className="flex items-center gap-2 border-t border-white/[0.07] px-4 py-3">
                   <button onClick={(e) => { e.stopPropagation(); openBrowse({ libFilter: l.id }) }} className="btn-primary flex-1 py-1.5 text-xs">
                     <FolderOpen className="h-3.5 w-3.5" /> 浏览与刮削
                   </button>

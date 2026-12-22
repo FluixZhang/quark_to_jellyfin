@@ -61,7 +61,11 @@ async fn views_impl(state: &AppState) -> Response {
         .await
         .unwrap_or_default();
     let sid = state.settings_snapshot().await.server_id;
-    let items: Vec<Value> = libs.iter().map(|l| library_view_dto(l, &sid)).collect();
+    let mut items: Vec<Value> = Vec::with_capacity(libs.len());
+    for l in &libs {
+        let tag = crate::api::images::library_image_tag(state, &l.id).await;
+        items.push(library_view_dto(l, &sid, tag.as_deref()));
+    }
     let total = items.len();
     Json(json!({
         "Items": items,
@@ -500,7 +504,8 @@ async fn get_item_impl(
             .unwrap_or(None);
         if let Some(l) = lib {
             let sid = state.settings_snapshot().await.server_id;
-            return Json(library_view_dto(&l, &sid)).into_response();
+            let tag = crate::api::images::library_image_tag(state, &l.id).await;
+            return Json(library_view_dto(&l, &sid, tag.as_deref())).into_response();
         }
         return StatusCode::NOT_FOUND.into_response();
     };

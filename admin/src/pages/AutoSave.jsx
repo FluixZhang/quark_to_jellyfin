@@ -1,8 +1,213 @@
 import React, { useEffect, useState } from 'react'
-import { ChevronLeft, Copy, Download, Eye, FileVideo, Folder, Link2, Loader2, Play, RefreshCw, Trash2, X } from 'lucide-react'
+import {
+  ChevronLeft,
+  Copy,
+  Download,
+  Edit2,
+  Eye,
+  FileVideo,
+  Folder,
+  FolderTree,
+  Link2,
+  Loader2,
+  Play,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react'
 import { api, formatBytes, formatTime } from '../api'
 import Badge from '../components/Badge'
 import QuarkDirPicker from '../components/QuarkDirPicker'
+
+function buildRelPath(stack, fileName) {
+  const parts = stack
+    .slice(1)
+    .map((s) => s.name)
+    .filter(Boolean)
+  parts.push(fileName)
+  return '/' + parts.join('/')
+}
+
+function toggleTargetInList(prev, item) {
+  const exists = prev.some((t) => t.fid === item.fid)
+  if (exists) {
+    return prev.filter((t) => t.fid !== item.fid)
+  }
+  const p = item.path || ''
+  // Remove any descendants (if selecting a parent dir) and any ancestors (if selecting a child)
+  const filtered = prev.filter((t) => {
+    const tp = t.path || ''
+    if (!p || !tp) return true
+    if (tp.startsWith(p + '/')) return false
+    if (p.startsWith(tp + '/')) return false
+    return true
+  })
+  return [...filtered, item]
+}
+
+function selectAllInCurrentDir(prev, pdirFid, stack, files) {
+  let next = [...prev]
+  for (const f of files || []) {
+    const path = buildRelPath(stack, f.file_name)
+    if (!next.some((t) => t.fid === f.fid)) {
+      next = toggleTargetInList(next, {
+        pdir_fid: pdirFid,
+        fid: f.fid,
+        name: f.file_name,
+        path,
+        dir: !!f.dir,
+      })
+    }
+  }
+  return next
+}
+
+function summarizeTargets(targets) {
+  if (!targets || targets.length === 0) return '全部根目录'
+  const labels = targets.map((t) => t.path || t.name || t.fid)
+  if (labels.length <= 2) return labels.join('，')
+  return `${labels.slice(0, 2).join('，')} 等 ${labels.length} 项`
+}
+
+function ShareSourceBrowser({
+  shareInfo,
+  shareStack,
+  selectedTargets,
+  onChangeTargets,
+  onNavigateUp,
+  onNavigateInto,
+  parsing,
+}) {
+  if (!shareInfo) return null
+  const pdirFid = shareInfo.pdir_fid || '0'
+  const files = shareInfo.files || []
+
+  const isSelected = (fid) => selectedTargets.some((t) => t.fid === fid)
+  const hasSelectedAncestor = (path) =>
+    !!path && selectedTargets.some((t) => t.path && path.startsWith(t.path + '/'))
+  const countSelectedChildren = (path) =>
+    path ? selectedTargets.filter((t) => t.path && t.path.startsWith(path + '/')).length : 0
+
+  return (
+    <div className="space-y-2.5 rounded-xl border border-white/[0.07] bg-zinc-950/60 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={onNavigateUp}
+            disabled={parsing || shareStack.length <= 1}
+            className="btn-sec px-2 py-1 text-xs"
+          >
+            <ChevronLeft className="h-3.5 w-3.5" /> 返回
+          </button>
+          <span className="truncate font-medium text-violet-300">{shareInfo.title || shareInfo.pwd_id}</span>
+          <span className="truncate text-zinc-500">({shareStack.map((s) => s.name).join(' / ')})</span>
+          {parsing && <Loader2 className="h-3.5 w-3.5 animate-spin text-violet-400" />}
+        </div>
+        <div className="flex shrink-0 gap-3">
+          <button
+            type="button"
+            onClick={() => onChangeTargets(selectAllInCurrentDir(selectedTargets, pdirFid, shareStack, files))}
+            className="text-violet-400 hover:underline"
+          >
+            全选当前目录
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeTargets([])}
+            className="text-zinc-400 hover:underline"
+          >
+            清空全部已选
+          </button>
+        </div>
+      </div>
+
+      {selectedTargets.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-violet-500/20 bg-violet-500/[0.06] px-2.5 py-2 text-[11px]">
+          <span className="mr-1 font-medium text-violet-300">已选 {selectedTargets.length} 项：</span>
+          {selectedTargets.map((t) => (
+            <span
+              key={t.fid}
+              className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-zinc-900/90 px-2 py-0.5 font-mono text-zinc-200"
+              title={t.path || t.name}
+            >
+              <span className="max-w-[220px] truncate">{t.path || t.name || t.fid}</span>
+              <button
+                type="button"
+                onClick={() => onChangeTargets(selectedTargets.filter((x) => x.fid !== t.fid))}
+                className="text-zinc-400 hover:text-rose-400"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      <div className="max-h-56 divide-y divide-white/[0.06] overflow-y-auto">
+        {files.map((f) => {
+          const fullPath = buildRelPath(shareStack, f.file_name)
+          const checked = isSelected(f.fid)
+          const ancestorSelected = hasSelectedAncestor(fullPath)
+          const childCount = f.dir ? countSelectedChildren(fullPath) : 0
+          return (
+            <div key={f.fid} className="flex items-center justify-between py-1.5 text-sm">
+              <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() =>
+                    onChangeTargets(
+                      toggleTargetInList(selectedTargets, {
+                        pdir_fid: pdirFid,
+                        fid: f.fid,
+                        name: f.file_name,
+                        path: fullPath,
+                        dir: !!f.dir,
+                      })
+                    )
+                  }
+                  className="rounded border-slate-600 bg-zinc-900 accent-violet-500"
+                />
+                {f.dir ? (
+                  <Folder className="h-4 w-4 shrink-0 text-amber-400" />
+                ) : (
+                  <FileVideo className="h-4 w-4 shrink-0 text-violet-400" />
+                )}
+                <span className="truncate">{f.file_name}</span>
+                {ancestorSelected && (
+                  <span className="shrink-0 rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-300">
+                    父目录已选
+                  </span>
+                )}
+                {childCount > 0 && (
+                  <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                    已选 {childCount} 项子内容
+                  </span>
+                )}
+              </label>
+              <div className="ml-3 flex shrink-0 items-center gap-3 text-xs text-zinc-500">
+                {!f.dir && <span>{formatBytes(f.size)}</span>}
+                {f.dir && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateInto(f.fid, f.file_name)}
+                    className="text-violet-400 hover:underline"
+                  >
+                    进入
+                  </button>
+                )}
+              </div>
+            </div>
+          )
+        })}
+        {files.length === 0 && (
+          <div className="py-6 text-center text-xs text-zinc-500">当前目录为空</div>
+        )}
+      </div>
+    </div>
+  )
+}
 
 export default function AutoSave({ toast }) {
   const [url, setUrl] = useState('')
@@ -12,7 +217,7 @@ export default function AutoSave({ toast }) {
 
   const [shareInfo, setShareInfo] = useState(null) // { pwd_id, title, files, pdir_fid }
   const [shareStack, setShareStack] = useState([{ fid: '0', name: '根目录' }])
-  const [selected, setSelected] = useState(new Set())
+  const [selectedTargets, setSelectedTargets] = useState([])
 
   const [libraries, setLibraries] = useState([])
   const [targetFid, setTargetFid] = useState('')
@@ -33,6 +238,21 @@ export default function AutoSave({ toast }) {
   const [runLogs, setRunLogs] = useState([])
   const [loadingLogs, setLoadingLogs] = useState(false)
 
+  // Edit task modal state
+  const [editTask, setEditTask] = useState(null)
+  const [editName, setEditName] = useState('')
+  const [editInterval, setEditInterval] = useState(3600)
+  const [editAutoSync, setEditAutoSync] = useState(true)
+  const [editTargetFid, setEditTargetFid] = useState('')
+  const [editTargetPath, setEditTargetPath] = useState('/')
+  const [editLibraryId, setEditLibraryId] = useState('')
+  const [editTargets, setEditTargets] = useState([])
+  const [editShareInfo, setEditShareInfo] = useState(null)
+  const [editShareStack, setEditShareStack] = useState([{ fid: '0', name: '根目录' }])
+  const [editParsing, setEditParsing] = useState(false)
+  const [editSaving, setEditSaving] = useState(false)
+  const [editPickerOpen, setEditPickerOpen] = useState(false)
+
   const loadMeta = async () => {
     try {
       const [lr, tr] = await Promise.all([api('/admin/api/libraries'), api('/admin/api/save/tasks')])
@@ -52,7 +272,7 @@ export default function AutoSave({ toast }) {
     loadMeta()
   }, [])
 
-  const parseShare = async (pdirFid = '0', pushName = null) => {
+  const parseShare = async (pdirFid = '0', pushName = null, resetSelection = false) => {
     if (!url.trim()) return toast('请先粘贴夸克分享链接', true)
     setParsing(true)
     try {
@@ -63,7 +283,9 @@ export default function AutoSave({ toast }) {
       setShareInfo(r)
       if (r.passcode && !passcode) setPasscode(r.passcode)
       if (r.title && !taskName) setTaskName(r.title)
-      setSelected(new Set((r.files || []).map((f) => f.fid)))
+      if (resetSelection) {
+        setSelectedTargets([])
+      }
       if (pushName) {
         setShareStack((s) => [...s, { fid: pdirFid, name: pushName }])
       } else if (pdirFid === '0') {
@@ -83,32 +305,21 @@ export default function AutoSave({ toast }) {
     parseShare(next[next.length - 1].fid)
   }
 
-  const toggleSelect = (fid) => {
-    setSelected((prev) => {
-      const n = new Set(prev)
-      if (n.has(fid)) n.delete(fid)
-      else n.add(fid)
-      return n
-    })
-  }
-
   const executeSave = async () => {
     if (!url.trim()) return toast('请填写夸克分享链接', true)
     if (!targetFid) return toast('请选择保存目录', true)
+    if (shareInfo && selectedTargets.length === 0) {
+      return toast('请至少勾选一个要转存的文件/目录（或点击「全选当前目录」）', true)
+    }
     setSaving(true)
     try {
-      const fidList = shareInfo ? Array.from(selected) : null
-      if (shareInfo && fidList.length === 0) {
-        setSaving(false)
-        return toast('请至少勾选一个要转存的文件/目录', true)
-      }
       const r = await api('/admin/api/save/execute', {
         method: 'POST',
         body: JSON.stringify({
           url: url.trim(),
           passcode: passcode.trim() || null,
           pdir_fid: shareInfo ? shareInfo.pdir_fid : '0',
-          fid_list: fidList,
+          source_targets: shareInfo ? selectedTargets : null,
           target_fid: targetFid,
           target_path: targetPath,
           library_id: libraryId || null,
@@ -159,7 +370,82 @@ export default function AutoSave({ toast }) {
     await api(`/admin/api/save/tasks/${t.id}`, { method: 'DELETE' })
     toast('已删除任务')
     if (detailTask?.id === t.id) setDetailTask(null)
+    if (editTask?.id === t.id) setEditTask(null)
     loadMeta()
+  }
+
+  const parseEditShare = async (taskObj, pdirFid = '0', pushName = null) => {
+    setEditParsing(true)
+    try {
+      const r = await api('/admin/api/save/parse', {
+        method: 'POST',
+        body: JSON.stringify({
+          url: taskObj.share_url,
+          passcode: taskObj.passcode || null,
+          pdir_fid: pdirFid,
+        }),
+      })
+      setEditShareInfo(r)
+      if (pushName) {
+        setEditShareStack((s) => [...s, { fid: pdirFid, name: pushName }])
+      } else if (pdirFid === '0') {
+        setEditShareStack([{ fid: '0', name: '根目录' }])
+      }
+    } catch (e) {
+      toast(e.message, true)
+    } finally {
+      setEditParsing(false)
+    }
+  }
+
+  const openEditTask = (t) => {
+    setEditTask(t)
+    setEditName(t.name || '')
+    setEditInterval(t.interval_secs ?? 3600)
+    setEditAutoSync(!!t.auto_sync)
+    setEditTargetFid(t.target_fid || '')
+    setEditTargetPath(t.target_path || '/')
+    setEditLibraryId(t.library_id || '')
+    setEditTargets(Array.isArray(t.source_targets) ? t.source_targets : [])
+    setEditShareInfo(null)
+    setEditShareStack([{ fid: '0', name: '根目录' }])
+    parseEditShare(t, '0')
+  }
+
+  const editShareUp = () => {
+    if (!editTask || editShareStack.length <= 1) return
+    const next = editShareStack.slice(0, -1)
+    setEditShareStack(next)
+    parseEditShare(editTask, next[next.length - 1].fid)
+  }
+
+  const saveEditTask = async () => {
+    if (!editTask) return
+    setEditSaving(true)
+    try {
+      const r = await api(`/admin/api/save/tasks/${editTask.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: editName.trim() || editTask.name,
+          interval_secs: Number(editInterval) || 0,
+          auto_sync: editAutoSync,
+          target_fid: editTargetFid,
+          target_path: editTargetPath,
+          library_id: editLibraryId,
+          source_targets: editTargets,
+        }),
+      })
+      toast('追更任务已更新')
+      setEditTask(null)
+      if (detailTask?.id === editTask.id && r.task) {
+        setDetailTask(r.task)
+      }
+      loadMeta()
+    } catch (e) {
+      toast(e.message, true)
+    } finally {
+      setEditSaving(false)
+    }
   }
 
   const copyText = async (text, label = '内容') => {
@@ -210,7 +496,9 @@ export default function AutoSave({ toast }) {
     <div className="space-y-6">
       <div>
         <h2 className="text-xl font-bold">自动转存</h2>
-        <p className="text-xs text-zinc-400">粘贴夸克分享链接（支持直接粘贴含提取码的整段文本），一键转存并自动触发入库与元信息更新。</p>
+        <p className="text-xs text-zinc-400">
+          粘贴夸克分享链接（支持直接粘贴含提取码的整段文本），可按需进入嵌套子目录多选要转存的源目录，并保存为定时追更任务。
+        </p>
       </div>
 
       <div className="card space-y-4">
@@ -233,7 +521,7 @@ export default function AutoSave({ toast }) {
                 onChange={(e) => setPasscode(e.target.value)}
                 placeholder="4 位"
               />
-              <button onClick={() => parseShare('0')} disabled={parsing} className="btn-sec shrink-0">
+              <button onClick={() => parseShare('0', null, true)} disabled={parsing} className="btn-sec shrink-0">
                 {parsing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Link2 className="h-4 w-4" />}
                 解析
               </button>
@@ -241,61 +529,15 @@ export default function AutoSave({ toast }) {
           </div>
         </div>
 
-        {shareInfo && (
-          <div className="rounded-xl border border-white/[0.07] bg-zinc-950/60 p-3">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2">
-                <button onClick={shareUp} disabled={shareStack.length <= 1} className="btn-sec px-2 py-1 text-xs">
-                  <ChevronLeft className="h-3.5 w-3.5" /> 返回
-                </button>
-                <span className="font-medium text-violet-300">{shareInfo.title || shareInfo.pwd_id}</span>
-                <span className="text-zinc-500">({shareStack.map((s) => s.name).join(' / ')})</span>
-              </div>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => setSelected(new Set((shareInfo.files || []).map((f) => f.fid)))}
-                  className="text-violet-400 hover:underline"
-                >
-                  全选
-                </button>
-                <button onClick={() => setSelected(new Set())} className="text-zinc-400 hover:underline">
-                  清空
-                </button>
-              </div>
-            </div>
-            <div className="max-h-56 overflow-y-auto divide-y divide-white/[0.06]">
-              {(shareInfo.files || []).map((f) => (
-                <div key={f.fid} className="flex items-center justify-between py-1.5 text-sm">
-                  <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
-                    <input
-                      type="checkbox"
-                      checked={selected.has(f.fid)}
-                      onChange={() => toggleSelect(f.fid)}
-                      className="rounded border-slate-600 bg-zinc-900 accent-violet-500"
-                    />
-                    {f.dir ? (
-                      <Folder className="h-4 w-4 shrink-0 text-amber-400" />
-                    ) : (
-                      <FileVideo className="h-4 w-4 shrink-0 text-violet-400" />
-                    )}
-                    <span className="truncate">{f.file_name}</span>
-                  </label>
-                  <div className="ml-3 flex shrink-0 items-center gap-3 text-xs text-zinc-500">
-                    {!f.dir && <span>{formatBytes(f.size)}</span>}
-                    {f.dir && (
-                      <button
-                        onClick={() => parseShare(f.fid, f.file_name)}
-                        className="text-violet-400 hover:underline"
-                      >
-                        进入
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        <ShareSourceBrowser
+          shareInfo={shareInfo}
+          shareStack={shareStack}
+          selectedTargets={selectedTargets}
+          onChangeTargets={setSelectedTargets}
+          onNavigateUp={shareUp}
+          onNavigateInto={(fid, name) => parseShare(fid, name)}
+          parsing={parsing}
+        />
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           <div>
@@ -349,7 +591,7 @@ export default function AutoSave({ toast }) {
               onChange={(e) => setSaveAsTask(e.target.checked)}
               className="accent-violet-500"
             />
-            同时保存为定时追更任务（自动跳过已存在文件）
+            同时保存为定时追更任务（记住已选源目录，自动跳过已存在文件）
           </label>
         </div>
 
@@ -379,7 +621,7 @@ export default function AutoSave({ toast }) {
         <div className="flex justify-end">
           <button onClick={executeSave} disabled={saving} className="btn-primary px-6">
             {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
-            立即转存{shareInfo ? ` (${selected.size} 项)` : ''}
+            立即转存{shareInfo ? ` (${selectedTargets.length} 项)` : ''}
           </button>
         </div>
       </div>
@@ -396,6 +638,7 @@ export default function AutoSave({ toast }) {
             <thead className="border-b border-white/[0.07] text-xs text-zinc-400">
               <tr>
                 <th className="py-2 pr-3">名称</th>
+                <th className="py-2 pr-3">监控源目录</th>
                 <th className="py-2 pr-3">目标目录</th>
                 <th className="py-2 pr-3">间隔</th>
                 <th className="py-2 pr-3">上次运行</th>
@@ -404,53 +647,75 @@ export default function AutoSave({ toast }) {
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.06]">
-              {tasks.map((t) => (
-                <tr key={t.id}>
-                  <td className="py-2.5 pr-3 font-medium">
-                    <button onClick={() => openTaskDetail(t)} className="text-left hover:text-violet-300 hover:underline">
-                      {t.name}
-                    </button>
-                  </td>
-                  <td className="py-2.5 pr-3 font-mono text-xs text-zinc-400">{t.target_path}</td>
-                  <td className="py-2.5 pr-3 text-xs text-zinc-400">{t.interval_secs}s</td>
-                  <td className="py-2.5 pr-3 text-xs text-zinc-400">
-                    <div>{formatTime(t.last_run_at)}</div>
-                    <div className="text-[11px] text-zinc-500">{t.last_message || ''}</div>
-                  </td>
-                  <td className="py-2.5 pr-3">
-                    <button onClick={() => toggleTask(t)}>
-                      <Badge tone={t.enabled ? (t.last_status === 'failed' ? 'err' : 'ok') : 'muted'}>
-                        {t.enabled ? (t.last_status === 'failed' ? '异常' : '启用') : '已暂停'}
-                      </Badge>
-                    </button>
-                  </td>
-                  <td className="py-2.5 text-right">
-                    <div className="inline-flex gap-1.5">
+              {tasks.map((t) => {
+                const st = Array.isArray(t.source_targets) ? t.source_targets : []
+                return (
+                  <tr key={t.id}>
+                    <td className="py-2.5 pr-3 font-medium">
+                      <button onClick={() => openTaskDetail(t)} className="text-left hover:text-violet-300 hover:underline">
+                        {t.name}
+                      </button>
+                    </td>
+                    <td className="max-w-[220px] py-2.5 pr-3 text-xs">
                       <button
-                        onClick={() => openTaskDetail(t)}
-                        className="btn-sec px-2.5 py-1 text-xs"
-                        title="查看明细"
+                        onClick={() => openEditTask(t)}
+                        className="group flex max-w-full items-center gap-1.5 text-left"
+                        title={st.length > 0 ? st.map((x) => x.path || x.name || x.fid).join('\n') : '全部根目录（点击修改）'}
                       >
-                        <Eye className="h-3.5 w-3.5" /> 明细
+                        <FolderTree className="h-3.5 w-3.5 shrink-0 text-violet-400/80" />
+                        <span className={`truncate font-mono ${st.length > 0 ? 'text-zinc-200' : 'text-zinc-500'} group-hover:text-violet-300`}>
+                          {summarizeTargets(st)}
+                        </span>
                       </button>
-                      <button
-                        onClick={() => runTask(t)}
-                        disabled={runningTaskId === t.id}
-                        className="btn-sec px-2.5 py-1 text-xs"
-                      >
-                        {runningTaskId === t.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-                        执行
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono text-xs text-zinc-400">{t.target_path}</td>
+                    <td className="py-2.5 pr-3 text-xs text-zinc-400">{t.interval_secs}s</td>
+                    <td className="py-2.5 pr-3 text-xs text-zinc-400">
+                      <div>{formatTime(t.last_run_at)}</div>
+                      <div className="text-[11px] text-zinc-500">{t.last_message || ''}</div>
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <button onClick={() => toggleTask(t)}>
+                        <Badge tone={t.enabled ? (t.last_status === 'failed' ? 'err' : 'ok') : 'muted'}>
+                          {t.enabled ? (t.last_status === 'failed' ? '异常' : '启用') : '已暂停'}
+                        </Badge>
                       </button>
-                      <button onClick={() => deleteTask(t)} className="btn-danger px-2 py-1 text-xs">
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                    <td className="py-2.5 text-right">
+                      <div className="inline-flex gap-1.5">
+                        <button
+                          onClick={() => openEditTask(t)}
+                          className="btn-sec px-2.5 py-1 text-xs"
+                          title="编辑追更配置与源目录"
+                        >
+                          <Edit2 className="h-3.5 w-3.5" /> 编辑
+                        </button>
+                        <button
+                          onClick={() => openTaskDetail(t)}
+                          className="btn-sec px-2.5 py-1 text-xs"
+                          title="查看明细"
+                        >
+                          <Eye className="h-3.5 w-3.5" /> 明细
+                        </button>
+                        <button
+                          onClick={() => runTask(t)}
+                          disabled={runningTaskId === t.id}
+                          className="btn-sec px-2.5 py-1 text-xs"
+                        >
+                          {runningTaskId === t.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                          执行
+                        </button>
+                        <button onClick={() => deleteTask(t)} className="btn-danger px-2 py-1 text-xs">
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
               {tasks.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-xs text-zinc-500">
+                  <td colSpan={7} className="py-8 text-center text-xs text-zinc-500">
                     暂无定时追更任务
                   </td>
                 </tr>
@@ -468,6 +733,136 @@ export default function AutoSave({ toast }) {
           setTargetPath(path)
         }}
       />
+
+      <QuarkDirPicker
+        open={editPickerOpen}
+        onClose={() => setEditPickerOpen(false)}
+        onSelect={(fid, path) => {
+          setEditTargetFid(fid)
+          setEditTargetPath(path)
+        }}
+      />
+
+      {editTask && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md">
+          <div className="flex max-h-[88vh] w-full max-w-2xl flex-col rounded-2xl border border-white/[0.1] bg-panel p-5 shadow-2xl">
+            <div className="mb-4 flex items-center justify-between">
+              <h3 className="text-base font-semibold">编辑追更任务：{editTask.name}</h3>
+              <button onClick={() => setEditTask(null)} className="text-zinc-400 hover:text-white">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto pr-1 text-xs">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-zinc-400">任务名称</label>
+                  <input className="input" value={editName} onChange={(e) => setEditName(e.target.value)} />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">检查间隔（秒）</label>
+                  <input
+                    className="input"
+                    type="number"
+                    value={editInterval}
+                    onChange={(e) => setEditInterval(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">关联媒体库</label>
+                  <select
+                    className="input"
+                    value={editLibraryId}
+                    onChange={(e) => {
+                      const lid = e.target.value
+                      setEditLibraryId(lid)
+                      const lib = libraries.find((l) => l.id === lid)
+                      if (lib) {
+                        setEditTargetFid(lib.quark_fid)
+                        setEditTargetPath(lib.quark_path)
+                      }
+                    }}
+                  >
+                    <option value="">不指定（自动按路径匹配）</option>
+                    {libraries.map((l) => (
+                      <option key={l.id} value={l.id}>
+                        {l.name} ({l.quark_path})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">目标保存目录</label>
+                  <div className="flex gap-2">
+                    <input className="input font-mono text-xs" value={editTargetPath} readOnly />
+                    <button type="button" onClick={() => setEditPickerOpen(true)} className="btn-sec shrink-0">
+                      <Folder className="h-3.5 w-3.5" /> 选择
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={editAutoSync}
+                  onChange={(e) => setEditAutoSync(e.target.checked)}
+                  className="accent-violet-500"
+                />
+                有新增文件时自动触发媒体库同步与刮削
+              </label>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="font-semibold text-zinc-200">监控源目录（留空则监控整个分享根目录）</div>
+                    <div className="text-[11px] text-zinc-500">支持进入嵌套子目录跨层级多选</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => parseEditShare(editTask, '0')}
+                    disabled={editParsing}
+                    className="btn-sec px-2.5 py-1 text-xs"
+                  >
+                    {editParsing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                    重新拉取目录
+                  </button>
+                </div>
+
+                {editShareInfo ? (
+                  <ShareSourceBrowser
+                    shareInfo={editShareInfo}
+                    shareStack={editShareStack}
+                    selectedTargets={editTargets}
+                    onChangeTargets={setEditTargets}
+                    onNavigateUp={editShareUp}
+                    onNavigateInto={(fid, name) => parseEditShare(editTask, fid, name)}
+                    parsing={editParsing}
+                  />
+                ) : (
+                  <div className="rounded-xl border border-white/[0.07] bg-zinc-950/60 p-4 text-center text-zinc-400">
+                    {editParsing ? (
+                      <span className="inline-flex items-center gap-2">
+                        <Loader2 className="h-4 w-4 animate-spin" /> 正在解析分享目录...
+                      </span>
+                    ) : (
+                      <span>分享目录加载失败，可点击右上角「重新拉取目录」重试</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-4 flex justify-end gap-2 border-t border-white/[0.07] pt-4">
+              <button onClick={() => setEditTask(null)} className="btn-sec text-xs">取消</button>
+              <button onClick={saveEditTask} disabled={editSaving} className="btn-primary text-xs">
+                {editSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                保存修改
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {detailTask && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md">
@@ -494,6 +889,31 @@ export default function AutoSave({ toast }) {
                       <Copy className="h-3 w-3" /> 复制
                     </button>
                   </div>
+                </div>
+                <div className="sm:col-span-2">
+                  <div className="mb-1 flex items-center justify-between text-zinc-500">
+                    <span>监控源目录</span>
+                    <button
+                      onClick={() => openEditTask(detailTask)}
+                      className="text-violet-400 hover:underline"
+                    >
+                      修改源目录
+                    </button>
+                  </div>
+                  {Array.isArray(detailTask.source_targets) && detailTask.source_targets.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {detailTask.source_targets.map((st) => (
+                        <span
+                          key={st.fid}
+                          className="rounded-md border border-white/[0.08] bg-zinc-900 px-2 py-0.5 font-mono text-[11px] text-zinc-200"
+                        >
+                          {st.path || st.name || st.fid}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="font-mono text-zinc-400">全部根目录</div>
+                  )}
                 </div>
                 <div>
                   <div className="mb-0.5 text-zinc-500">提取码 / Share ID</div>

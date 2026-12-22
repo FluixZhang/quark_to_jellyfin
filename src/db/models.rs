@@ -95,6 +95,7 @@ pub struct SaveTaskRow {
     pub passcode: String,
     pub target_fid: String,
     pub target_path: String,
+    pub source_targets_json: Option<String>,
     pub library_id: Option<String>,
     pub auto_sync: i64,
     pub enabled: i64,

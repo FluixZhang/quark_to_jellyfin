@@ -3,7 +3,11 @@ use serde_json::{json, Map, Value};
 use crate::db::models::{LibraryRow, MediaItemRow, MediaSubtitleRow, UserDataRow};
 use crate::util::{normalize_jellyfin_date, unix_to_rfc3339};
 
-pub fn library_view_dto(lib: &LibraryRow, server_id: &str) -> Value {
+pub fn library_view_dto(lib: &LibraryRow, server_id: &str, primary_image_tag: Option<&str>) -> Value {
+    let mut image_tags = Map::new();
+    if let Some(tag) = primary_image_tag {
+        image_tags.insert("Primary".into(), json!(tag));
+    }
     json!({
         "Id": lib.id,
         "Name": lib.name,
@@ -12,7 +16,7 @@ pub fn library_view_dto(lib: &LibraryRow, server_id: &str) -> Value {
         "CollectionType": lib.collection_type,
         "IsFolder": true,
         "Path": lib.quark_path,
-        "ImageTags": {},
+        "ImageTags": Value::Object(image_tags),
         "BackdropImageTags": [],
         "LocationType": "FileSystem",
         "UserData": {

@@ -574,7 +574,16 @@ async fn list_libraries(
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
-    Json(json!({ "libraries": libs })).into_response()
+    let mut out: Vec<Value> = Vec::with_capacity(libs.len());
+    for l in &libs {
+        let tag = crate::api::images::library_image_tag(&state, &l.id).await;
+        let mut v = serde_json::to_value(l).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("image_tag".into(), json!(tag));
+        }
+        out.push(v);
+    }
+    Json(json!({ "libraries": out })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1219,36 +1228,49 @@ async fn metadata_stats(
     if let Err(r) = require_admin(&state, &headers, &query).await {
         return r;
     }
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM media_items WHERE item_type IN ('Series', 'Movie')",
-    )
-    .fetch_one(&state.db)
-    .await
-    .unwrap_or(0);
-    let matched: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM media_items WHERE item_type IN ('Series', 'Movie') AND tmdb_id IS NOT NULL AND tmdb_id != ''",
-    )
-    .fetch_one(&state.db)
-    .await
-    .unwrap_or(0);
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM media_items WHERE item_type IN ('Series', 'Movie') AND scrape_status = 'pending'",
-    )
-    .fetch_one(&state.db)
-    .await
-    .unwrap_or(0);
-    let failed: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM media_items WHERE item_type IN ('Series', 'Movie') AND scrape_status = 'failed'",
-    )
-    .fetch_one(&state.db)
-    .await
-    .unwrap_or(0);
-    let locked: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM media_items WHERE item_type IN ('Series', 'Movie') AND metadata_locked = 1",
-    )
-    .fetch_one(&state.db)
-    .await
-    .unwrap_or(0);
+    let lib_id = query
+        .get("library_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let item_type = query
+        .get("type")
+        .map(|s| s.trim())
+        .filter(|s| matches!(*s, "Series" | "Movie"));
+
+    let mut base_where = String::from("WHERE item_type IN ('Series', 'Movie')");
+    if lib_id.is_some() {
+        base_where.push_str(" AND library_id = ?");
+    }
+    if item_type.is_some() {
+        base_where.push_str(" AND item_type = ?");
+    }
+
+    let count_with = |extra: &str| {
+        let db = state.db.clone();
+        let sql = if extra.is_empty() {
+            format!("SELECT COUNT(*) FROM media_items {base_where}")
+        } else {
+            format!("SELECT COUNT(*) FROM media_items {base_where} AND {extra}")
+        };
+        let lib_owned = lib_id.map(str::to_string);
+        let type_owned = item_type.map(str::to_string);
+        async move {
+            let mut q = sqlx::query_scalar::<_, i64>(&sql);
+            if let Some(l) = lib_owned {
+                q = q.bind(l);
+            }
+            if let Some(t) = type_owned {
+                q = q.bind(t);
+            }
+            q.fetch_one(&db).await.unwrap_or(0)
+        }
+    };
+
+    let total = count_with("").await;
+    let matched = count_with("tmdb_id IS NOT NULL AND tmdb_id != ''").await;
+    let pending = count_with("scrape_status = 'pending'").await;
+    let failed = count_with("scrape_status = 'failed'").await;
+    let locked = count_with("metadata_locked = 1").await;
     Json(json!({
         "total": total,
         "matched": matched,
