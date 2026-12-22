@@ -19,12 +19,31 @@ pub fn library_view_dto(lib: &LibraryRow, server_id: &str) -> Value {
             "PlaybackPositionTicks": 0,
             "PlayCount": 0,
             "IsFavorite": false,
-            "Played": false
+            "Played": false,
+            "Key": lib.id,
+            "ItemId": lib.id
         }
     })
 }
 
-pub fn user_data_dto(ud: Option<&UserDataRow>, unplayed_count: Option<i64>) -> Value {
+/// Quark API returns `duration` in seconds (e.g. 2726 for ~45m), even though the DB column
+/// is named `duration_ms`. Convert safely to Jellyfin ticks (1s = 10_000_000 ticks).
+pub fn duration_to_ticks(raw: i64) -> i64 {
+    if raw <= 0 {
+        return 0;
+    }
+    if raw < 100_000 {
+        raw * 10_000_000
+    } else {
+        raw * 10_000
+    }
+}
+
+pub fn user_data_dto(
+    ud: Option<&UserDataRow>,
+    unplayed_count: Option<i64>,
+    item_id: &str,
+) -> Value {
     let mut map = Map::new();
     match ud {
         Some(u) => {
@@ -46,6 +65,8 @@ pub fn user_data_dto(ud: Option<&UserDataRow>, unplayed_count: Option<i64>) -> V
     if let Some(cnt) = unplayed_count {
         map.insert("UnplayedItemCount".into(), json!(cnt));
     }
+    map.insert("Key".into(), json!(item_id));
+    map.insert("ItemId".into(), json!(item_id));
     Value::Object(map)
 }
 
@@ -57,13 +78,38 @@ pub fn media_source_dto(
     media_source_dto_with_probe(item, subtitles, token, None)
 }
 
+fn normalize_media_streams(streams: &mut [Value]) {
+    for s in streams {
+        if let Some(obj) = s.as_object_mut() {
+            obj.entry("IsInterlaced".to_string()).or_insert_with(|| json!(false));
+            obj.entry("IsForced".to_string()).or_insert_with(|| json!(false));
+            obj.entry("IsHearingImpaired".to_string()).or_insert_with(|| json!(false));
+            obj.entry("IsOriginal".to_string()).or_insert_with(|| json!(false));
+            obj.entry("IsExternal".to_string()).or_insert_with(|| json!(false));
+            obj.entry("IsDefault".to_string()).or_insert_with(|| json!(false));
+            obj.entry("SupportsExternalStream".to_string()).or_insert_with(|| json!(false));
+            let is_text_sub = obj.get("Type").and_then(Value::as_str) == Some("Subtitle")
+                && !matches!(
+                    obj.get("Codec").and_then(Value::as_str).unwrap_or(""),
+                    "pgs" | "pgssub" | "hdmv_pgs_subtitle" | "dvdsub" | "dvd_subtitle"
+                );
+            obj.entry("IsTextSubtitleStream".to_string())
+                .or_insert_with(|| json!(is_text_sub));
+        }
+    }
+}
+
 pub fn media_source_dto_with_probe(
     item: &MediaItemRow,
     subtitles: &[MediaSubtitleRow],
     token: Option<&str>,
     probed: Option<&[crate::streaming::probe::ProbedStream]>,
 ) -> Value {
-    let container = item.container.as_deref().unwrap_or("mp4");
+    let container = item
+        .container
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mp4");
     let mut direct_url = format!(
         "/Videos/{}/stream.{}?static=true&mediaSourceId={}",
         item.id, container, item.id
@@ -73,7 +119,7 @@ pub fn media_source_dto_with_probe(
     }
 
     let mut streams: Vec<Value> = Vec::new();
-    let mut default_audio_index: Option<i64> = None;
+    let default_audio_index: Option<i64>;
     let mut next_ext_sub_idx: i64 = 0;
 
     if let Some(pstreams) = probed.filter(|ps| !ps.is_empty()) {
@@ -165,8 +211,8 @@ pub fn media_source_dto_with_probe(
             }
         }
     } else {
-        // Fallback synthetic video stream when ffprobe is unavailable or hasn't run yet
-        next_ext_sub_idx = 1;
+        // Fallback synthetic video + audio streams when ffprobe is unavailable or hasn't run yet
+        next_ext_sub_idx = 2;
         streams.push(json!({
             "Type": "Video",
             "Index": 0,
@@ -177,6 +223,17 @@ pub fn media_source_dto_with_probe(
             "IsExternal": false,
             "DisplayTitle": format!("{}p", item.video_height.unwrap_or(1080))
         }));
+        streams.push(json!({
+            "Type": "Audio",
+            "Index": 1,
+            "Codec": "aac",
+            "Channels": 2,
+            "SampleRate": 48000,
+            "IsDefault": true,
+            "IsExternal": false,
+            "DisplayTitle": "AAC 2.0"
+        }));
+        default_audio_index = Some(1);
     }
 
     for sub in subtitles {
@@ -203,7 +260,8 @@ pub fn media_source_dto_with_probe(
         next_ext_sub_idx = next_ext_sub_idx.max(sub.stream_index) + 1;
     }
 
-    let runtime_ticks = item.duration_ms * 10_000;
+    normalize_media_streams(&mut streams);
+    let runtime_ticks = duration_to_ticks(item.duration_ms);
     let mut map = Map::new();
     map.insert("Id".into(), json!(item.id));
     map.insert("Name".into(), json!(item.name));
@@ -222,6 +280,12 @@ pub fn media_source_dto_with_probe(
     map.insert("SupportsDirectStream".into(), json!(true));
     map.insert("SupportsTranscoding".into(), json!(false));
     map.insert("SupportsProbing".into(), json!(true));
+    map.insert("ReadAtNativeFramerate".into(), json!(false));
+    map.insert("IgnoreDts".into(), json!(false));
+    map.insert("IgnoreIndex".into(), json!(false));
+    map.insert("GenPtsInput".into(), json!(false));
+    map.insert("TranscodingSubProtocol".into(), json!("http"));
+    map.insert("HasSegments".into(), json!(false));
     map.insert("IsRemote".into(), json!(false));
     map.insert("IsInfiniteStream".into(), json!(false));
     map.insert("RequiresOpening".into(), json!(false));
@@ -305,7 +369,8 @@ pub fn transcode_media_source_dto(
         }));
     }
 
-    let runtime_ticks = item.duration_ms * 10_000;
+    normalize_media_streams(&mut streams);
+    let runtime_ticks = duration_to_ticks(item.duration_ms);
     let mut map = Map::new();
     map.insert("Id".into(), json!(source_id));
     map.insert("Name".into(), json!(format!("转码 · {} - {}", tc.label, item.name)));
@@ -323,6 +388,12 @@ pub fn transcode_media_source_dto(
     map.insert("SupportsDirectStream".into(), json!(true));
     map.insert("SupportsTranscoding".into(), json!(false));
     map.insert("SupportsProbing".into(), json!(true));
+    map.insert("ReadAtNativeFramerate".into(), json!(false));
+    map.insert("IgnoreDts".into(), json!(false));
+    map.insert("IgnoreIndex".into(), json!(false));
+    map.insert("GenPtsInput".into(), json!(false));
+    map.insert("TranscodingSubProtocol".into(), json!("http"));
+    map.insert("HasSegments".into(), json!(false));
     map.insert("IsRemote".into(), json!(false));
     map.insert("IsInfiniteStream".into(), json!(false));
     map.insert("RequiresOpening".into(), json!(false));
@@ -398,7 +469,8 @@ pub fn audio_transcode_media_source_dto(
         }));
     }
 
-    let runtime_ticks = item.duration_ms * 10_000;
+    normalize_media_streams(&mut streams);
+    let runtime_ticks = duration_to_ticks(item.duration_ms);
     let mut map = Map::new();
     map.insert("Id".into(), json!(source_id));
     map.insert("Name".into(), json!(format!("原画 · AAC 兼容 - {}", item.name)));
@@ -416,6 +488,12 @@ pub fn audio_transcode_media_source_dto(
     map.insert("SupportsDirectStream".into(), json!(true));
     map.insert("SupportsTranscoding".into(), json!(false));
     map.insert("SupportsProbing".into(), json!(true));
+    map.insert("ReadAtNativeFramerate".into(), json!(false));
+    map.insert("IgnoreDts".into(), json!(false));
+    map.insert("IgnoreIndex".into(), json!(false));
+    map.insert("GenPtsInput".into(), json!(false));
+    map.insert("TranscodingSubProtocol".into(), json!("http"));
+    map.insert("HasSegments".into(), json!(false));
     map.insert("IsRemote".into(), json!(false));
     map.insert("IsInfiniteStream".into(), json!(false));
     map.insert("RequiresOpening".into(), json!(false));
@@ -477,7 +555,7 @@ pub fn item_dto(
             map.insert("Container".into(), json!(c));
         }
         if item.duration_ms > 0 {
-            map.insert("RunTimeTicks".into(), json!(item.duration_ms * 10_000));
+            map.insert("RunTimeTicks".into(), json!(duration_to_ticks(item.duration_ms)));
         }
         map.insert("CanDownload".into(), json!(true));
         map.insert("CanDelete".into(), json!(false));
@@ -544,14 +622,15 @@ pub fn item_dto(
     }
     map.insert("ProviderIds".into(), Value::Object(provider_ids));
 
-    map.insert("UserData".into(), user_data_dto(ud, unplayed_count));
+    map.insert("UserData".into(), user_data_dto(ud, unplayed_count, &item.id));
 
     if !is_folder {
         let subs = subtitles.unwrap_or(&[]);
-        map.insert(
-            "MediaSources".into(),
-            json!([media_source_dto(item, subs, token)]),
-        );
+        let ms = media_source_dto(item, subs, token);
+        if let Some(mstreams) = ms.get("MediaStreams") {
+            map.insert("MediaStreams".into(), mstreams.clone());
+        }
+        map.insert("MediaSources".into(), json!([ms]));
     }
 
     Value::Object(map)

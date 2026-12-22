@@ -37,6 +37,8 @@ pub async fn get_image_indexed_head(
 }
 
 async fn serve_image(state: &AppState, item_id: &str, image_type: &str, head_only: bool) -> Response {
+    let norm_id = item_id.replace('-', "");
+    let item_id = norm_id.as_str();
     let kind = image_type.to_ascii_lowercase();
     let is_backdrop = kind == "backdrop" || kind == "thumb";
     let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(

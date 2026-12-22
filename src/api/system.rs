@@ -13,7 +13,7 @@ pub async fn info_public(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "Id": s.server_id,
         "ServerName": s.server_name,
-        "Version": "10.10.0",
+        "Version": "10.11.0",
         "ProductName": "Jellyfin Server",
         "OperatingSystem": "Linux",
         "StartupWizardCompleted": true,
@@ -26,7 +26,7 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "Id": s.server_id,
         "ServerName": s.server_name,
-        "Version": "10.10.0",
+        "Version": "10.11.0",
         "ProductName": "Jellyfin Server",
         "OperatingSystem": "Linux",
         "OperatingSystemDisplayName": "Linux",
@@ -37,7 +37,17 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<Value> {
         "CanSelfRestart": false,
         "CanLaunchWebBrowser": false,
         "StartupWizardCompleted": true,
-        "HasUpdateAvailable": false
+        "HasUpdateAvailable": false,
+        "LocalAddress": "",
+        "ProgramDataPath": "/app/data",
+        "WebPath": "",
+        "ItemsByNamePath": "",
+        "CachePath": "",
+        "LogPath": "",
+        "InternalMetadataPath": "",
+        "TranscodingTempPath": "",
+        "CastReceiverApplications": [],
+        "CompletedInstallations": []
     }))
 }
 

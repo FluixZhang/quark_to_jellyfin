@@ -152,6 +152,74 @@ pub async fn require_admin(
 }
 
 pub fn user_dto(user: &UserRow, server_id: &str) -> Value {
+    let configuration = json!({
+        "AudioLanguagePreference": "",
+        "PlayDefaultAudioTrack": true,
+        "SubtitleLanguagePreference": "",
+        "DisplayMissingEpisodes": false,
+        "GroupedFolders": [],
+        "SubtitleMode": "Default",
+        "DisplayCollectionsView": false,
+        "EnableLocalPassword": false,
+        "OrderedViews": [],
+        "LatestItemsExcludes": [],
+        "MyMediaExcludes": [],
+        "HidePlayedInLatest": false,
+        "RememberAudioSelections": true,
+        "RememberSubtitleSelections": true,
+        "EnableNextEpisodeAutoPlay": true,
+        "CastReceiverId": ""
+    });
+    let mut p = serde_json::Map::new();
+    p.insert("IsAdministrator".into(), json!(user.is_admin != 0));
+    p.insert("IsHidden".into(), json!(false));
+    p.insert("IsDisabled".into(), json!(false));
+    p.insert("BlockedTags".into(), json!([]));
+    p.insert("AllowedTags".into(), json!([]));
+    p.insert("EnableUserPreferenceAccess".into(), json!(true));
+    p.insert("AccessSchedules".into(), json!([]));
+    p.insert("BlockUnratedItems".into(), json!([]));
+    p.insert("EnableRemoteControlOfOtherUsers".into(), json!(false));
+    p.insert("EnableSharedDeviceControl".into(), json!(true));
+    p.insert("EnableRemoteAccess".into(), json!(true));
+    p.insert("EnableLiveTvManagement".into(), json!(false));
+    p.insert("EnableLiveTvAccess".into(), json!(false));
+    p.insert("EnableMediaPlayback".into(), json!(true));
+    p.insert("EnableAudioPlaybackTranscoding".into(), json!(false));
+    p.insert("EnableVideoPlaybackTranscoding".into(), json!(false));
+    p.insert("EnablePlaybackRemuxing".into(), json!(true));
+    p.insert("ForceRemoteSourceTranscoding".into(), json!(false));
+    p.insert("EnableContentDeletion".into(), json!(false));
+    p.insert("EnableContentDeletionFromFolders".into(), json!([]));
+    p.insert("EnableContentDownloading".into(), json!(true));
+    p.insert("EnableSyncTranscoding".into(), json!(false));
+    p.insert("EnableMediaConversion".into(), json!(false));
+    p.insert("EnabledDevices".into(), json!([]));
+    p.insert("EnableAllDevices".into(), json!(true));
+    p.insert("EnabledChannels".into(), json!([]));
+    p.insert("EnableAllChannels".into(), json!(true));
+    p.insert("EnabledFolders".into(), json!([]));
+    p.insert("EnableAllFolders".into(), json!(true));
+    p.insert("InvalidLoginAttemptCount".into(), json!(0));
+    p.insert("LoginAttemptsBeforeLockout".into(), json!(-1));
+    p.insert("MaxActiveSessions".into(), json!(0));
+    p.insert("EnablePublicSharing".into(), json!(false));
+    p.insert("BlockedMediaFolders".into(), json!([]));
+    p.insert("BlockedChannels".into(), json!([]));
+    p.insert("RemoteClientBitrateLimit".into(), json!(0));
+    p.insert(
+        "AuthenticationProviderId".into(),
+        json!("Jellyfin.Server.Implementations.Users.DefaultAuthenticationProvider"),
+    );
+    p.insert(
+        "PasswordResetProviderId".into(),
+        json!("Jellyfin.Server.Implementations.Users.DefaultPasswordResetProvider"),
+    );
+    p.insert("SyncPlayAccess".into(), json!("CreateAndJoinGroups"));
+    p.insert("EnableCollectionManagement".into(), json!(false));
+    p.insert("EnableSubtitleManagement".into(), json!(false));
+    p.insert("EnableLyricManagement".into(), json!(false));
+    let policy = Value::Object(p);
     json!({
         "Id": user.id,
         "Name": user.username,
@@ -162,33 +230,8 @@ pub fn user_dto(user: &UserRow, server_id: &str) -> Value {
         "EnableAutoLogin": false,
         "LastLoginDate": unix_to_rfc3339(now_unix()),
         "LastActivityDate": unix_to_rfc3339(now_unix()),
-        "Configuration": {
-            "PlayDefaultAudioTrack": true,
-            "DisplayMissingEpisodes": false,
-            "SubtitleMode": "Default",
-            "EnableLocalPassword": false,
-            "OrderedViews": [],
-            "LatestItemsExcludes": [],
-            "MyMediaExcludes": [],
-            "HidePlayedInLatest": false,
-            "RememberAudioSelections": true,
-            "RememberSubtitleSelections": true,
-            "EnableNextEpisodeAutoPlay": true
-        },
-        "Policy": {
-            "IsAdministrator": user.is_admin != 0,
-            "IsHidden": false,
-            "IsDisabled": false,
-            "EnableAllFolders": true,
-            "EnabledFolders": [],
-            "EnableMediaPlayback": true,
-            "EnableAudioPlaybackTranscoding": false,
-            "EnableVideoPlaybackTranscoding": false,
-            "EnablePlaybackRemuxing": false,
-            "EnableContentDeletion": false,
-            "EnableContentDownloading": true,
-            "EnableRemoteAccess": true
-        }
+        "Configuration": configuration,
+        "Policy": policy
     })
 }
 
@@ -249,6 +292,22 @@ pub async fn authenticate_by_name(
     Json(json!({
         "User": user_val,
         "SessionInfo": {
+            "PlayState": {
+                "CanSeek": false,
+                "IsPaused": false,
+                "IsMuted": false,
+                "RepeatMode": "RepeatNone",
+                "PlaybackOrder": "Default"
+            },
+            "AdditionalUsers": [],
+            "Capabilities": {
+                "PlayableMediaTypes": ["Video"],
+                "SupportedCommands": [],
+                "SupportsMediaControl": false,
+                "SupportsPersistentIdentifier": true
+            },
+            "RemoteEndPoint": "",
+            "PlayableMediaTypes": ["Video"],
             "Id": new_id(),
             "UserId": user.id,
             "UserName": user.username,
@@ -261,7 +320,9 @@ pub async fn authenticate_by_name(
             "SupportsMediaControl": false,
             "SupportsRemoteControl": false,
             "HasCustomDeviceName": false,
-            "LastActivityDate": unix_to_rfc3339(now)
+            "LastActivityDate": unix_to_rfc3339(now),
+            "LastPlaybackCheckIn": unix_to_rfc3339(now),
+            "SupportedCommands": []
         },
         "AccessToken": token,
         "ServerId": settings.server_id

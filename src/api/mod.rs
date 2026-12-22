@@ -36,19 +36,35 @@ pub fn jellyfin_routes() -> Router<Arc<AppState>> {
         .route("/Users/authenticatebyname", post(auth::authenticate_by_name))
         .route("/users/authenticatebyname", post(auth::authenticate_by_name))
         .route("/Users/Me", get(auth::get_me))
+        .route("/users/me", get(auth::get_me))
         .route("/Users/{user_id}", get(auth::get_user))
+        .route("/users/{user_id}", get(auth::get_user))
         .route("/Users/{user_id}/Views", get(items::user_views))
+        .route("/users/{user_id}/views", get(items::user_views))
         .route("/UserViews", get(items::user_views_no_id))
+        .route("/userviews", get(items::user_views_no_id))
         .route("/Users/{user_id}/GroupingOptions", get(system::empty_array))
         // Items & Browsing
         .route("/Users/{user_id}/Items", get(items::user_items))
+        .route("/users/{user_id}/items", get(items::user_items))
         .route("/Items", get(items::items_no_user))
+        .route("/items", get(items::items_no_user))
         .route("/Users/{user_id}/Items/Latest", get(items::latest_items))
+        .route("/users/{user_id}/items/latest", get(items::latest_items))
         .route("/Items/Latest", get(items::latest_items_no_user))
+        .route("/items/latest", get(items::latest_items_no_user))
+        .route("/Items/Suggestions", get(items::items_suggestions))
+        .route("/items/suggestions", get(items::items_suggestions))
+        .route("/Users/{user_id}/Items/Suggestions", get(items::items_suggestions_for_user))
+        .route("/users/{user_id}/items/suggestions", get(items::items_suggestions_for_user))
         .route("/Users/{user_id}/Items/Resume", get(items::resume_items))
+        .route("/users/{user_id}/items/resume", get(items::resume_items))
         .route("/UserItems/Resume", get(items::resume_items_no_user))
+        .route("/useritems/resume", get(items::resume_items_no_user))
         .route("/Users/{user_id}/Items/{item_id}", get(items::get_item_for_user))
+        .route("/users/{user_id}/items/{item_id}", get(items::get_item_for_user))
         .route("/Items/{item_id}", get(items::get_item))
+        .route("/items/{item_id}", get(items::get_item))
         .route("/Users/{user_id}/Items/{item_id}/SpecialFeatures", get(system::empty_array))
         .route("/Items/{item_id}/Similar", get(items::empty_query_result))
         .route("/Items/{item_id}/ThemeMedia", get(items::empty_theme_media))
@@ -58,13 +74,17 @@ pub fn jellyfin_routes() -> Router<Arc<AppState>> {
         .route("/Items/Filters", get(items::empty_filters))
         .route("/Items/Filters2", get(items::empty_filters))
         .route("/Search/Hints", get(items::search_hints))
+        .route("/search/hints", get(items::search_hints))
         .route("/Genres", get(items::empty_query_result))
         .route("/Studios", get(items::empty_query_result))
         .route("/Persons", get(items::empty_query_result))
         // TV Shows
         .route("/Shows/{series_id}/Seasons", get(items::show_seasons))
+        .route("/shows/{series_id}/seasons", get(items::show_seasons))
         .route("/Shows/{series_id}/Episodes", get(items::show_episodes))
+        .route("/shows/{series_id}/episodes", get(items::show_episodes))
         .route("/Shows/NextUp", get(items::next_up))
+        .route("/shows/nextup", get(items::next_up))
         // Playback & Streaming
         .route(
             "/Items/{item_id}/PlaybackInfo",
@@ -212,7 +232,23 @@ pub fn jellyfin_routes() -> Router<Arc<AppState>> {
             get(images::get_image).head(images::get_image_head),
         )
         .route(
+            "/items/{item_id}/Images/{image_type}",
+            get(images::get_image).head(images::get_image_head),
+        )
+        .route(
+            "/items/{item_id}/images/{image_type}",
+            get(images::get_image).head(images::get_image_head),
+        )
+        .route(
             "/Items/{item_id}/Images/{image_type}/{index}",
+            get(images::get_image_indexed).head(images::get_image_indexed_head),
+        )
+        .route(
+            "/items/{item_id}/Images/{image_type}/{index}",
+            get(images::get_image_indexed).head(images::get_image_indexed_head),
+        )
+        .route(
+            "/items/{item_id}/images/{image_type}/{index}",
             get(images::get_image_indexed).head(images::get_image_indexed_head),
         )
         // Jellyfin-compatible Library refresh endpoints

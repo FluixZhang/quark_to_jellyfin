@@ -41,8 +41,9 @@ pub async fn playback_info(
         Ok(u) => u,
         Err(r) => return r,
     };
+    let real_item_id_norm = item_id.replace('-', "");
     let item: Option<MediaItemRow> = sqlx::query_as("SELECT * FROM media_items WHERE id = ?")
-        .bind(&item_id)
+        .bind(&real_item_id_norm)
         .fetch_optional(&state.db)
         .await
         .unwrap_or(None);
@@ -318,8 +319,9 @@ async fn stream_video_impl(
     let is_aac = item_is_aac
         || effective_source_id.is_some_and(|s| s.ends_with("__aac"));
 
+    let real_item_id_norm = real_item_id.replace('-', "");
     let item: Option<MediaItemRow> = sqlx::query_as("SELECT * FROM media_items WHERE id = ?")
-        .bind(real_item_id)
+        .bind(&real_item_id_norm)
         .fetch_optional(&state.db)
         .await
         .unwrap_or(None);
@@ -405,8 +407,9 @@ pub async fn stream_transcode_segment(
     let Some(seg_url) = query.get("seg").map(String::as_str).filter(|s| !s.is_empty()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let real_item_id_norm = real_item_id.replace('-', "");
     let item: Option<MediaItemRow> = sqlx::query_as("SELECT * FROM media_items WHERE id = ?")
-        .bind(real_item_id)
+        .bind(&real_item_id_norm)
         .fetch_optional(&state.db)
         .await
         .unwrap_or(None);
@@ -429,8 +432,9 @@ pub async fn stream_transcode_segment_head(
     let Some(seg_url) = query.get("seg").map(String::as_str).filter(|s| !s.is_empty()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let real_item_id_norm = real_item_id.replace('-', "");
     let item: Option<MediaItemRow> = sqlx::query_as("SELECT * FROM media_items WHERE id = ?")
-        .bind(real_item_id)
+        .bind(&real_item_id_norm)
         .fetch_optional(&state.db)
         .await
         .unwrap_or(None);
@@ -640,7 +644,9 @@ async fn upsert_progress(
             .bind(item_id)
             .fetch_optional(&state.db)
             .await?;
-    let runtime_ticks = duration_ms.map(|d| d.0 * 10_000).unwrap_or(0);
+    let runtime_ticks = duration_ms
+        .map(|d| crate::api::dto::duration_to_ticks(d.0))
+        .unwrap_or(0);
     let mark_played = is_stop
         && runtime_ticks > 0
         && (pos_ticks as f64) >= (runtime_ticks as f64) * 0.9;
@@ -738,7 +744,7 @@ async fn set_played_flag(
             .fetch_optional(&state.db)
             .await
             .unwrap_or(None);
-    Json(user_data_dto(ud.as_ref(), None)).into_response()
+    Json(user_data_dto(ud.as_ref(), None, item_id)).into_response()
 }
 
 pub async fn mark_favorite(
@@ -805,5 +811,5 @@ async fn set_favorite_flag(
             .fetch_optional(&state.db)
             .await
             .unwrap_or(None);
-    Json(user_data_dto(ud.as_ref(), None)).into_response()
+    Json(user_data_dto(ud.as_ref(), None, item_id)).into_response()
 }

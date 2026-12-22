@@ -12,7 +12,7 @@ FROM rust:bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && printf 'fn main() {}\n' > src/main.rs \
-    && RUSTFLAGS="-A warnings" cargo build --release --locked \
+    && cargo build --release --locked --quiet \
     && rm -rf src
 COPY src ./src
 COPY migrations ./migrations

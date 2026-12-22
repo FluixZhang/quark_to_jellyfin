@@ -102,7 +102,10 @@ async fn query_items(
     token: Option<&str>,
     query: &HashMap<String, String>,
 ) -> Response {
-    let parent_id = q_get(query, "ParentId").filter(|s| !s.is_empty());
+    let parent_id_norm = q_get(query, "ParentId")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('-', ""));
+    let parent_id = parent_id_norm.as_deref();
     let recursive = q_bool(query, "Recursive");
     let include_types = q_get(query, "IncludeItemTypes").filter(|s| !s.is_empty());
     let search_term = q_get(query, "SearchTerm").filter(|s| !s.is_empty());
@@ -245,6 +248,38 @@ async fn query_items(
     .into_response()
 }
 
+pub async fn items_suggestions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let auth = match require_auth(&state, &headers, &query).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let limit = q_i64(&query, "limit").unwrap_or(12).clamp(1, 50);
+    let rows: Vec<MediaItemRow> = sqlx::query_as(
+        "SELECT * FROM media_items WHERE item_type IN ('Movie', 'Series')
+         ORDER BY updated_at DESC LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let total = rows.len();
+    let dtos = hydrate_items(&state, &auth.id, Some(&auth.token), &rows).await;
+    Json(json!({ "Items": dtos, "TotalRecordCount": total, "StartIndex": 0 })).into_response()
+}
+
+pub async fn items_suggestions_for_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(_user_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    items_suggestions(State(state), headers, Query(query)).await
+}
+
 pub async fn latest_items(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -276,7 +311,10 @@ async fn latest_impl(
     token: Option<&str>,
     query: &HashMap<String, String>,
 ) -> Response {
-    let parent_id = q_get(query, "ParentId").filter(|s| !s.is_empty());
+    let parent_id_norm = q_get(query, "ParentId")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('-', ""));
+    let parent_id = parent_id_norm.as_deref();
     let limit = q_i64(query, "Limit").unwrap_or(16).clamp(1, 100);
 
     let rows: Vec<MediaItemRow> = if let Some(pid) = parent_id {
@@ -385,8 +423,9 @@ async fn get_item_impl(
     token: Option<&str>,
     item_id: &str,
 ) -> Response {
+    let item_id_norm = item_id.replace('-', "");
     let item: Option<MediaItemRow> = sqlx::query_as("SELECT * FROM media_items WHERE id = ?")
-        .bind(item_id)
+        .bind(&item_id_norm)
         .fetch_optional(&state.db)
         .await
         .unwrap_or(None);
@@ -394,7 +433,7 @@ async fn get_item_impl(
     let Some(item) = item else {
         // Also check libraries table (some clients query /Items/{libraryId})
         let lib: Option<LibraryRow> = sqlx::query_as("SELECT * FROM libraries WHERE id = ?")
-            .bind(item_id)
+            .bind(&item_id_norm)
             .fetch_optional(&state.db)
             .await
             .unwrap_or(None);
@@ -412,9 +451,29 @@ async fn get_item_impl(
             .await
             .unwrap_or_default();
 
-    let mut dtos = hydrate_items_with_subs(state, user_id, token, &[item], Some(&subs)).await;
+    let mut dtos = hydrate_items_with_subs(state, user_id, token, std::slice::from_ref(&item), Some(&subs)).await;
     match dtos.pop() {
-        Some(v) => Json(v).into_response(),
+        Some(mut v) => {
+            if !matches!(item.item_type.as_str(), "Folder" | "Series" | "Season") {
+                if let Some((probed, _)) =
+                    crate::streaming::probe::load_cached_probe(&state.db, &item.id).await
+                {
+                    let ms = crate::api::dto::media_source_dto_with_probe(
+                        &item,
+                        &subs,
+                        token,
+                        Some(&probed),
+                    );
+                    if let Some(obj) = v.as_object_mut() {
+                        if let Some(mstreams) = ms.get("MediaStreams") {
+                            obj.insert("MediaStreams".into(), mstreams.clone());
+                        }
+                        obj.insert("MediaSources".into(), json!([ms]));
+                    }
+                }
+            }
+            Json(v).into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -429,11 +488,12 @@ pub async fn show_seasons(
         Ok(u) => u,
         Err(r) => return r,
     };
+    let series_id_norm = series_id.replace('-', "");
     let rows: Vec<MediaItemRow> = sqlx::query_as(
         "SELECT * FROM media_items WHERE series_id = ? AND item_type = 'Season'
          ORDER BY COALESCE(season_number, 0) ASC",
     )
-    .bind(&series_id)
+    .bind(&series_id_norm)
     .fetch_all(&state.db)
     .await
     .unwrap_or_default();
@@ -452,7 +512,11 @@ pub async fn show_episodes(
         Ok(u) => u,
         Err(r) => return r,
     };
-    let season_id = q_get(&query, "SeasonId").filter(|s| !s.is_empty());
+    let series_id = series_id.replace('-', "");
+    let season_id_norm = q_get(&query, "SeasonId")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('-', ""));
+    let season_id = season_id_norm.as_deref();
     let season_num = q_i64(&query, "Season");
     let rows: Vec<MediaItemRow> = if let Some(sid) = season_id {
         sqlx::query_as(
@@ -499,7 +563,10 @@ pub async fn next_up(
         Err(r) => return r,
     };
     let limit = q_i64(&query, "Limit").unwrap_or(12).clamp(1, 50);
-    let series_id = q_get(&query, "SeriesId").filter(|s| !s.is_empty());
+    let series_id_norm = q_get(&query, "SeriesId")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('-', ""));
+    let series_id = series_id_norm.as_deref();
 
     let rows: Vec<MediaItemRow> = if let Some(sid) = series_id {
         sqlx::query_as(
