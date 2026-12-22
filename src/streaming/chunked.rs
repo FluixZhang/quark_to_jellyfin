@@ -537,6 +537,10 @@ pub async fn serve_chunked(
         HeaderValue::from_static(content_type_for_ext(container.unwrap_or(""))),
     );
     out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    out_headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
     if is_partial {
         out_headers.insert(
             header::CONTENT_RANGE,

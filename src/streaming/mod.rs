@@ -266,6 +266,10 @@ pub async fn stream_quark_file(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache"),
     );
+    out_headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
 
     if method == Method::HEAD {
         drop(permit);
@@ -399,12 +403,17 @@ pub async fn stream_quark_transcode(
             .to_ascii_lowercase()
             .ends_with(".m3u8");
         let qcfg = state.quark.config_snapshot().await;
-        let mut up_headers = match QuarkDriver::build_download_headers(&qcfg, &[]) {
+        let mut up_headers = match QuarkDriver::build_download_headers(&qcfg, &tc.extra_cookies) {
             Ok(h) => h,
             Err(e) => {
                 return (StatusCode::INTERNAL_SERVER_ERROR, format!("header error: {e}")).into_response();
             }
         };
+        // On 3rd attempt (if Quark CDN still returned 412 with Cookie), try without Cookie
+        // (some v2/play auth_key CDN edges reject Cookie headers and only require Referer + UA).
+        if attempt >= 3 {
+            up_headers.remove(header::COOKIE);
+        }
         // Never send Range for HLS playlists: we must fetch and rewrite the entire .m3u8
         if !is_hls_url {
             if let Some(ref r) = range_hdr {
@@ -447,6 +456,13 @@ pub async fn stream_quark_transcode(
             tracing::warn!(fid = %fid, status = code, "transcode upstream {code}, refreshing v2/play cache");
             state.quark.invalidate_transcode_cache(fid).await;
             continue;
+        }
+        if (code == 403 || code == 412) && attempt == 2 {
+            tracing::warn!(fid = %fid, status = code, "transcode upstream {code} after refresh, retrying without Cookie");
+            continue;
+        }
+        if code >= 400 {
+            tracing::warn!(fid = %fid, resolution = %resolution, status = code, attempt, "transcode upstream failed");
         }
         break (resp, tc.size, tc.url);
     };
@@ -523,6 +539,10 @@ pub async fn stream_quark_transcode(
         out_headers.insert(header::CONTENT_TYPE, v);
     }
     out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    out_headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
 
     if method == Method::HEAD {
         drop(permit);
@@ -688,12 +708,21 @@ pub async fn stream_quark_transcode_segment(
     let resp = loop {
         attempt += 1;
         let qcfg = state.quark.config_snapshot().await;
-        let mut up_headers = match QuarkDriver::build_download_headers(&qcfg, &[]) {
+        let extra_cookies = state
+            .quark
+            .get_transcode_url(fid, resolution)
+            .await
+            .map(|t| t.extra_cookies)
+            .unwrap_or_default();
+        let mut up_headers = match QuarkDriver::build_download_headers(&qcfg, &extra_cookies) {
             Ok(h) => h,
             Err(e) => {
                 return (StatusCode::INTERNAL_SERVER_ERROR, format!("header error: {e}")).into_response();
             }
         };
+        if attempt >= 3 {
+            up_headers.remove(header::COOKIE);
+        }
         if let Some(r) = req_headers.get(header::RANGE) {
             up_headers.insert(header::RANGE, r.clone());
         }
@@ -720,6 +749,9 @@ pub async fn stream_quark_transcode_segment(
                 target_url = fresh_url;
                 continue;
             }
+        }
+        if (code == 403 || code == 412) && attempt == 2 {
+            continue;
         }
         break r;
     };
@@ -818,7 +850,7 @@ async fn refresh_hls_segment_url(
     }
     let tc = state.quark.get_transcode_url(fid, resolution).await.ok()?;
     let qcfg = state.quark.config_snapshot().await;
-    let headers = QuarkDriver::build_download_headers(&qcfg, &[]).ok()?;
+    let headers = QuarkDriver::build_download_headers(&qcfg, &tc.extra_cookies).ok()?;
     let resp = tokio::time::timeout(timeout, state.http.get(&tc.url).headers(headers).send())
         .await
         .ok()?
@@ -929,6 +961,10 @@ pub async fn stream_audio_transcode(
         HeaderValue::from_static("video/x-matroska"),
     );
     out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    out_headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
     out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
 
     if method == Method::HEAD {

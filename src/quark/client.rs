@@ -28,6 +28,8 @@ pub struct TranscodeStream {
     pub size: u64,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    #[serde(skip)]
+    pub extra_cookies: Vec<String>,
 }
 
 fn resolution_rank(res: &str) -> u8 {
@@ -220,7 +222,7 @@ impl QuarkDriver {
             format!("{}/1/clouddrive/file/v2/play", self.base_api_url)
         };
 
-        let raw: serde_json::Value = self
+        let resp = self
             .http
             .post(&url)
             .headers(headers)
@@ -233,7 +235,16 @@ impl QuarkDriver {
             .timeout(Duration::from_secs(15))
             .send()
             .await
-            .context("failed to call Quark v2/play API")?
+            .context("failed to call Quark v2/play API")?;
+
+        let extra_cookies: Vec<String> = resp
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(|s| s.to_string()))
+            .collect();
+
+        let raw: serde_json::Value = resp
             .json()
             .await
             .context("failed to decode Quark v2/play response")?;
@@ -278,6 +289,7 @@ impl QuarkDriver {
                     size,
                     width,
                     height,
+                    extra_cookies: extra_cookies.clone(),
                 });
             }
         }
@@ -315,18 +327,40 @@ impl QuarkDriver {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_str(&cfg.user_agent)?);
         headers.insert(REFERER, HeaderValue::from_str(&cfg.referer)?);
-        let mut cookie = cfg.cookie.trim().to_string();
-        for sc in extra_cookies {
-            if let Some(kv) = sc.split(';').next() {
-                let kv = kv.trim();
-                if !kv.is_empty() {
-                    if !cookie.is_empty() {
-                        cookie.push_str("; ");
-                    }
-                    cookie.push_str(kv);
+        // Merge cookies by key so fresh Set-Cookie tokens (like `__puus`) override stale values
+        // instead of producing duplicate cookie names that cause Quark CDN 412 rejections.
+        let mut ordered: Vec<(String, String)> = Vec::new();
+        let mut upsert = |pair: &str| {
+            let trimmed = pair.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let k = k.trim().to_string();
+                let v = v.trim().to_string();
+                if k.is_empty() {
+                    return;
+                }
+                if let Some(existing) = ordered.iter_mut().find(|(ek, _)| *ek == k) {
+                    existing.1 = v;
+                } else {
+                    ordered.push((k, v));
                 }
             }
+        };
+        for part in cfg.cookie.split(';') {
+            upsert(part);
         }
+        for sc in extra_cookies {
+            if let Some(kv) = sc.split(';').next() {
+                upsert(kv);
+            }
+        }
+        let cookie = ordered
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
         if !cookie.is_empty() {
             headers.insert(COOKIE, HeaderValue::from_str(&cookie)?);
         }
