@@ -22,6 +22,10 @@ pub const KEY_PROXY_CACHE_IDLE_CLEAR_SECS: &str = "streaming.proxy_cache_idle_cl
 pub const KEY_PROXY_RATE_LIMIT_MBPS: &str = "streaming.proxy_rate_limit_mbps";
 pub const KEY_ENABLE_TRANSCODE_SOURCES: &str = "streaming.enable_transcode_sources";
 pub const KEY_ENABLE_AUDIO_TRANSCODE: &str = "streaming.enable_audio_transcode";
+pub const KEY_TRANSCODE_MODE: &str = "streaming.transcode_mode";
+pub const KEY_FFMPEG_MAX_CONCURRENT: &str = "streaming.ffmpeg_max_concurrent";
+pub const KEY_FFMPEG_MAX_THREADS: &str = "streaming.ffmpeg_max_threads";
+pub const KEY_FFMPEG_MAX_HEIGHT: &str = "streaming.ffmpeg_max_height";
 pub const KEY_SCAN_INTERVAL: &str = "sync.scan_interval_secs";
 pub const KEY_WEBHOOK_DEBOUNCE: &str = "sync.webhook_debounce_secs";
 pub const KEY_WEBHOOK_DELAY: &str = "sync.webhook_delay_secs";
@@ -121,6 +125,20 @@ pub async fn load_runtime_settings(
     }
     if let Some(v) = map.get(KEY_ENABLE_AUDIO_TRANSCODE) {
         s.enable_audio_transcode = matches!(v.as_str(), "1" | "true" | "yes");
+    }
+    if let Some(v) = map.get(KEY_TRANSCODE_MODE) {
+        if matches!(v.as_str(), "hybrid" | "quark_only" | "local_only" | "off") {
+            s.transcode_mode = v.clone();
+        }
+    }
+    if let Some(v) = map.get(KEY_FFMPEG_MAX_CONCURRENT).and_then(|x| x.parse::<usize>().ok()) {
+        s.ffmpeg_max_concurrent = v.clamp(1, 4);
+    }
+    if let Some(v) = map.get(KEY_FFMPEG_MAX_THREADS).and_then(|x| x.parse::<usize>().ok()) {
+        s.ffmpeg_max_threads = v.clamp(1, 16);
+    }
+    if let Some(v) = map.get(KEY_FFMPEG_MAX_HEIGHT).and_then(|x| x.parse::<u32>().ok()) {
+        s.ffmpeg_max_height = v.clamp(360, 2160);
     }
     if let Some(v) = map.get(KEY_SCAN_INTERVAL).and_then(|x| x.parse().ok()) {
         s.scan_interval_secs = v;

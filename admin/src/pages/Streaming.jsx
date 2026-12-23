@@ -12,6 +12,10 @@ export default function Streaming({ toast }) {
   const [rateLimitMbps, setRateLimitMbps] = useState(0)
   const [enableTranscode, setEnableTranscode] = useState(false)
   const [enableAudioTranscode, setEnableAudioTranscode] = useState(false)
+  const [transcodeMode, setTranscodeMode] = useState('hybrid')
+  const [ffmpegMaxConc, setFfmpegMaxConc] = useState(1)
+  const [ffmpegMaxThreads, setFfmpegMaxThreads] = useState(4)
+  const [ffmpegMaxHeight, setFfmpegMaxHeight] = useState(1080)
   const [ffmpegAvailable, setFfmpegAvailable] = useState(null)
   const [ffmpegVersion, setFfmpegVersion] = useState('')
 
@@ -27,6 +31,10 @@ export default function Streaming({ toast }) {
       setRateLimitMbps(c.proxy_rate_limit_mbps ?? 0)
       setEnableTranscode(!!c.enable_transcode_sources)
       setEnableAudioTranscode(!!c.enable_audio_transcode)
+      setTranscodeMode(c.transcode_mode || 'hybrid')
+      setFfmpegMaxConc(c.ffmpeg_max_concurrent ?? 1)
+      setFfmpegMaxThreads(c.ffmpeg_max_threads ?? 4)
+      setFfmpegMaxHeight(c.ffmpeg_max_height ?? 1080)
       setFfmpegAvailable(!!c.ffmpeg_available)
       setFfmpegVersion(c.ffmpeg_version || '')
     } catch (e) {
@@ -52,6 +60,10 @@ export default function Streaming({ toast }) {
           proxy_rate_limit_mbps: Number(rateLimitMbps),
           enable_transcode_sources: enableTranscode,
           enable_audio_transcode: enableAudioTranscode,
+          transcode_mode: transcodeMode,
+          ffmpeg_max_concurrent: Number(ffmpegMaxConc),
+          ffmpeg_max_threads: Number(ffmpegMaxThreads),
+          ffmpeg_max_height: Number(ffmpegMaxHeight),
         }),
       })
       toast('代理参数已保存')
@@ -69,21 +81,91 @@ export default function Streaming({ toast }) {
       </div>
 
       <div className="card space-y-4">
-        <label className="flex cursor-pointer items-start justify-between gap-4">
-          <div className="space-y-1">
-            <div className="text-sm font-semibold text-zinc-100">启用夸克转码播放源（原画 / 转码切换）</div>
-            <p className="text-xs text-zinc-400">
-              开启后，播放器（Tsukimi / Jellyfin 等）在播放信息中可同时看到「原画」与夸克云端转码档位（如 4K / 超清 / 高清 / 流畅）。
-              均由服务端携带 Cookie 透明代理转发，可显著规避原画单连接限速；关闭时仅提供「原画」。
-            </p>
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-zinc-100">自适应码率切换策略（MaxStreamingBitrate）</div>
+              <p className="mt-0.5 text-xs text-zinc-400">
+                对接 AFinity / Findroid / Jellyfin 客户端原生的画质与码率切换菜单。智能混合模式下优先路由至夸克云端转码（0 CPU 负担、省带宽），
+                在夸克无可用档位或切换非默认音轨时自动回退至本机 FFmpeg 限流动态 HLS 软转。
+              </p>
+            </div>
           </div>
-          <input
-            type="checkbox"
-            checked={enableTranscode}
-            onChange={(e) => setEnableTranscode(e.target.checked)}
-            className="mt-1 h-4 w-4 shrink-0 accent-violet-500"
-          />
-        </label>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
+            <div className="md:col-span-2 lg:col-span-1">
+              <label className="mb-1 block text-xs text-zinc-400">转码路由策略</label>
+              <select
+                className="input"
+                value={transcodeMode}
+                onChange={(e) => setTranscodeMode(e.target.value)}
+              >
+                <option value="hybrid">智能混合（夸克优先 + 本机兜底）</option>
+                <option value="quark_only">仅夸克云端（0 CPU 负担）</option>
+                <option value="local_only">仅本机 FFmpeg（动态 HLS）</option>
+                <option value="off">关闭自适应码率转码</option>
+              </select>
+            </div>
+            {(transcodeMode === 'hybrid' || transcodeMode === 'local_only') && (
+              <>
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-400">本机转码最大并发路数</label>
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    max={4}
+                    value={ffmpegMaxConc}
+                    onChange={(e) => setFfmpegMaxConc(e.target.value)}
+                  />
+                  <p className="mt-1 text-[11px] text-zinc-500">范围 1–4；无 GPU 虚拟机建议 1</p>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-400">单路 FFmpeg 线程上限</label>
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={ffmpegMaxThreads}
+                    onChange={(e) => setFfmpegMaxThreads(e.target.value)}
+                  />
+                  <p className="mt-1 text-[11px] text-zinc-500">范围 1–16；推荐设为核数的一半（如 4）</p>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-400">本机转码最高分辨率</label>
+                  <select
+                    className="input"
+                    value={ffmpegMaxHeight}
+                    onChange={(e) => setFfmpegMaxHeight(Number(e.target.value))}
+                  >
+                    <option value={720}>720p</option>
+                    <option value={1080}>1080p（推荐）</option>
+                    <option value={1440}>1440p</option>
+                    <option value={2160}>2160p</option>
+                  </select>
+                  <p className="mt-1 text-[11px] text-zinc-500">4K 原盘软转时自动降至此上限</p>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="border-t border-zinc-800/80 pt-4">
+          <label className="flex cursor-pointer items-start justify-between gap-4">
+            <div className="space-y-1">
+              <div className="text-sm font-semibold text-zinc-100">在版本列表中展示夸克转码源（原画 / 转码手动切换）</div>
+              <p className="text-xs text-zinc-400">
+                开启后，支持多版本的播放器（如 Tsukimi）在「版本 / 播放源」下拉框中也能手动看到夸克云端各清晰度档位。
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={enableTranscode}
+              onChange={(e) => setEnableTranscode(e.target.checked)}
+              className="mt-1 h-4 w-4 shrink-0 accent-violet-500"
+            />
+          </label>
+        </div>
 
         <div className="border-t border-zinc-800/80 pt-4">
           <label className="flex cursor-pointer items-start justify-between gap-4">

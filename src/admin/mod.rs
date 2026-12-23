@@ -843,6 +843,10 @@ async fn get_streaming_config(
         "proxy_rate_limit_mbps": s.proxy_rate_limit_mbps,
         "enable_transcode_sources": s.enable_transcode_sources,
         "enable_audio_transcode": s.enable_audio_transcode,
+        "transcode_mode": s.transcode_mode,
+        "ffmpeg_max_concurrent": s.ffmpeg_max_concurrent,
+        "ffmpeg_max_threads": s.ffmpeg_max_threads,
+        "ffmpeg_max_height": s.ffmpeg_max_height,
         "ffmpeg_available": state.ffmpeg_version.is_some(),
         "ffmpeg_version": state.ffmpeg_version,
         "chunk_cache": chunk_cache
@@ -861,6 +865,10 @@ struct UpdateStreamingReq {
     proxy_rate_limit_mbps: Option<u64>,
     enable_transcode_sources: Option<bool>,
     enable_audio_transcode: Option<bool>,
+    transcode_mode: Option<String>,
+    ffmpeg_max_concurrent: Option<usize>,
+    ffmpeg_max_threads: Option<usize>,
+    ffmpeg_max_height: Option<u32>,
 }
 
 async fn update_streaming_config(
@@ -954,6 +962,40 @@ async fn update_streaming_config(
             &state.db,
             settings::KEY_ENABLE_AUDIO_TRANSCODE,
             if ac { "1" } else { "0" },
+        )
+        .await;
+    }
+    if let Some(mode) = req.transcode_mode.as_deref() {
+        if matches!(mode, "hybrid" | "quark_only" | "local_only" | "off") {
+            s.transcode_mode = mode.to_string();
+            let _ = settings::set(&state.db, settings::KEY_TRANSCODE_MODE, mode).await;
+        }
+    }
+    if let Some(mc) = req.ffmpeg_max_concurrent {
+        s.ffmpeg_max_concurrent = mc.clamp(1, 4);
+        let _ = settings::set(
+            &state.db,
+            settings::KEY_FFMPEG_MAX_CONCURRENT,
+            &s.ffmpeg_max_concurrent.to_string(),
+        )
+        .await;
+        state.hls_manager.set_max_concurrent(s.ffmpeg_max_concurrent);
+    }
+    if let Some(mt) = req.ffmpeg_max_threads {
+        s.ffmpeg_max_threads = mt.clamp(1, 16);
+        let _ = settings::set(
+            &state.db,
+            settings::KEY_FFMPEG_MAX_THREADS,
+            &s.ffmpeg_max_threads.to_string(),
+        )
+        .await;
+    }
+    if let Some(mh) = req.ffmpeg_max_height {
+        s.ffmpeg_max_height = mh.clamp(360, 2160);
+        let _ = settings::set(
+            &state.db,
+            settings::KEY_FFMPEG_MAX_HEIGHT,
+            &s.ffmpeg_max_height.to_string(),
         )
         .await;
     }
@@ -1079,8 +1121,12 @@ async fn kill_active_stream(
     if let Err(r) = require_admin(&state, &headers, &query).await {
         return r;
     }
-    if let Some((_, Some(handle))) = state.active_streams.write().await.get(&id) {
-        handle.abort();
+    if let Some(hls_key) = id.strip_prefix("local_hls:") {
+        state.hls_manager.stop_session(&state, hls_key).await;
+    } else if let Some((_, handle)) = state.active_streams.write().await.remove(&id) {
+        if let Some(h) = handle {
+            h.abort();
+        }
     }
     Json(json!({ "ok": true })).into_response()
 }

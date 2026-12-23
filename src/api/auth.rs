@@ -43,8 +43,12 @@ pub fn extract_token(headers: &HeaderMap, query: &HashMap<String, String>) -> Op
             }
         }
     }
-    for key in ["api_key", "ApiKey", "X-Emby-Token", "X-MediaBrowser-Token"] {
-        if let Some(v) = query.get(key) {
+    for (k, v) in query {
+        if k.eq_ignore_ascii_case("api_key")
+            || k.eq_ignore_ascii_case("apikey")
+            || k.eq_ignore_ascii_case("x-emby-token")
+            || k.eq_ignore_ascii_case("x-mediabrowser-token")
+        {
             let t = v.trim();
             if !t.is_empty() {
                 return Some(t.to_string());
@@ -151,7 +155,7 @@ pub async fn require_admin(
     Ok(user)
 }
 
-pub fn user_dto(user: &UserRow, server_id: &str) -> Value {
+pub fn user_dto(user: &UserRow, server_id: &str, allow_transcode: bool) -> Value {
     let configuration = json!({
         "AudioLanguagePreference": "",
         "PlayDefaultAudioTrack": true,
@@ -185,8 +189,8 @@ pub fn user_dto(user: &UserRow, server_id: &str) -> Value {
     p.insert("EnableLiveTvManagement".into(), json!(false));
     p.insert("EnableLiveTvAccess".into(), json!(false));
     p.insert("EnableMediaPlayback".into(), json!(true));
-    p.insert("EnableAudioPlaybackTranscoding".into(), json!(false));
-    p.insert("EnableVideoPlaybackTranscoding".into(), json!(false));
+    p.insert("EnableAudioPlaybackTranscoding".into(), json!(allow_transcode));
+    p.insert("EnableVideoPlaybackTranscoding".into(), json!(allow_transcode));
     p.insert("EnablePlaybackRemuxing".into(), json!(true));
     p.insert("ForceRemoteSourceTranscoding".into(), json!(false));
     p.insert("EnableContentDeletion".into(), json!(false));
@@ -251,11 +255,12 @@ pub async fn authenticate_by_name(
     Json(req): Json<AuthByNameReq>,
 ) -> Response {
     let pw = req.pw.or(req.password).unwrap_or_default();
-    let user: Option<UserRow> = sqlx::query_as("SELECT * FROM users WHERE username = ?")
-        .bind(req.username.trim())
-        .fetch_optional(&state.db)
-        .await
-        .unwrap_or(None);
+    let user: Option<UserRow> =
+        sqlx::query_as("SELECT * FROM users WHERE LOWER(username) = LOWER(?)")
+            .bind(req.username.trim())
+            .fetch_optional(&state.db)
+            .await
+            .unwrap_or(None);
 
     let Some(user) = user else {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Invalid username or password" }))).into_response();
@@ -288,7 +293,8 @@ pub async fn authenticate_by_name(
     .await;
 
     let settings = state.settings_snapshot().await;
-    let user_val = user_dto(&user, &settings.server_id);
+    let allow_tc = settings.transcode_mode != "off";
+    let user_val = user_dto(&user, &settings.server_id, allow_tc);
     Json(json!({
         "User": user_val,
         "SessionInfo": {
@@ -334,6 +340,106 @@ pub async fn public_users() -> Json<Value> {
     Json(json!([]))
 }
 
+pub async fn get_users(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let auth = match require_auth(&state, &headers, &query).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let settings = state.settings_snapshot().await;
+    let allow_tc = settings.transcode_mode != "off";
+    let rows: Vec<UserRow> = if auth.is_admin {
+        sqlx::query_as("SELECT * FROM users ORDER BY created_at ASC")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+    } else {
+        sqlx::query_as("SELECT * FROM users WHERE id = ?")
+            .bind(&auth.id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+    };
+    let dtos: Vec<Value> = rows
+        .iter()
+        .map(|u| user_dto(u, &settings.server_id, allow_tc))
+        .collect();
+    Json(Value::Array(dtos)).into_response()
+}
+
+pub async fn get_sessions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let auth = match require_auth(&state, &headers, &query).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let device_filter = query
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("deviceId"))
+        .map(|(_, v)| v.as_str())
+        .filter(|s| !s.is_empty());
+
+    let row: Option<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT device_id, device_name, app_name, last_used_at
+         FROM access_tokens WHERE token = ?",
+    )
+    .bind(&auth.token)
+    .fetch_optional(&state.db)
+    .await
+    .unwrap_or(None);
+
+    let (device_id, device_name, app_name, last_used) = row.unwrap_or_else(|| {
+        (String::new(), "Device".to_string(), "Client".to_string(), now_unix())
+    });
+    if let Some(df) = device_filter {
+        if !device_id.is_empty() && !device_id.eq_ignore_ascii_case(df) {
+            return Json(json!([])).into_response();
+        }
+    }
+    let sid = state.settings_snapshot().await.server_id;
+    let ts = unix_to_rfc3339(last_used);
+    Json(json!([{
+        "PlayState": {
+            "CanSeek": false,
+            "IsPaused": false,
+            "IsMuted": false,
+            "RepeatMode": "RepeatNone",
+            "PlaybackOrder": "Default"
+        },
+        "AdditionalUsers": [],
+        "Capabilities": {
+            "PlayableMediaTypes": ["Video"],
+            "SupportedCommands": [],
+            "SupportsMediaControl": false,
+            "SupportsPersistentIdentifier": true
+        },
+        "RemoteEndPoint": "",
+        "PlayableMediaTypes": ["Video"],
+        "Id": auth.token,
+        "UserId": auth.id,
+        "UserName": auth.username,
+        "Client": if app_name.is_empty() { "Client" } else { &app_name },
+        "DeviceName": if device_name.is_empty() { "Device" } else { &device_name },
+        "DeviceId": if device_id.is_empty() { &auth.token } else { &device_id },
+        "ApplicationVersion": "1.0.0",
+        "ServerId": sid,
+        "IsActive": true,
+        "SupportsMediaControl": false,
+        "SupportsRemoteControl": false,
+        "HasCustomDeviceName": false,
+        "LastActivityDate": ts,
+        "LastPlaybackCheckIn": ts,
+        "SupportedCommands": []
+    }]))
+    .into_response()
+}
+
 pub async fn get_me(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -359,15 +465,17 @@ pub async fn get_user(
 }
 
 async fn fetch_user_resp(state: &AppState, user_id: &str) -> Response {
+    let norm_id = user_id.replace('-', "");
     let user: Option<UserRow> = sqlx::query_as("SELECT * FROM users WHERE id = ?")
-        .bind(user_id)
+        .bind(&norm_id)
         .fetch_optional(&state.db)
         .await
         .unwrap_or(None);
     match user {
         Some(u) => {
-            let sid = state.settings_snapshot().await.server_id;
-            Json(user_dto(&u, &sid)).into_response()
+            let s = state.settings_snapshot().await;
+            let allow_tc = s.transcode_mode != "off";
+            Json(user_dto(&u, &s.server_id, allow_tc)).into_response()
         }
         None => StatusCode::NOT_FOUND.into_response(),
     }

@@ -1,5 +1,6 @@
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,6 +8,55 @@ use sqlx::SqlitePool;
 
 use crate::state::AppState;
 use crate::util::now_unix;
+
+const NEGATIVE_CACHE_SECS: u64 = 600;
+
+fn probe_failed_cache() -> &'static Mutex<HashMap<String, Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn probe_inflight_set() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Spawn a deduplicated background `ffprobe` for `item_id` so `PlaybackInfo` never blocks playback start.
+pub fn spawn_background_probe(state: Arc<AppState>, item_id: String) {
+    if state.ffmpeg_version.is_none() {
+        return;
+    }
+    // Skip if recently failed (negative cache)
+    {
+        let mut failed = probe_failed_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(until) = failed.get(&item_id) {
+            if Instant::now() < *until {
+                return;
+            }
+            failed.remove(&item_id);
+        }
+    }
+    // Deduplicate concurrent background probes for the same item
+    {
+        let mut inflight = probe_inflight_set().lock().unwrap_or_else(|e| e.into_inner());
+        if !inflight.insert(item_id.clone()) {
+            return;
+        }
+    }
+    tokio::spawn(async move {
+        let res = probe_and_cache(&state, &item_id, false).await;
+        if let Err(e) = res {
+            tracing::warn!(item_id = %item_id, "background ffprobe failed (cached 10m): {e}");
+            let mut failed = probe_failed_cache().lock().unwrap_or_else(|e| e.into_inner());
+            failed.insert(
+                item_id.clone(),
+                Instant::now() + Duration::from_secs(NEGATIVE_CACHE_SECS),
+            );
+        }
+        let mut inflight = probe_inflight_set().lock().unwrap_or_else(|e| e.into_inner());
+        inflight.remove(&item_id);
+    });
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbedStream {
@@ -97,7 +147,7 @@ pub async fn probe_and_cache(
     }
 
     let url = format!(
-        "http://127.0.0.1:{}/Videos/{item_id}/stream?internal=1",
+        "http://127.0.0.1:{}/Videos/{item_id}/stream?internal=1&probe=1",
         state.listen_port
     );
     let mut cmd = tokio::process::Command::new("ffprobe");
@@ -106,6 +156,10 @@ pub async fn probe_and_cache(
         .args([
             "-v",
             "error",
+            "-probesize",
+            "5000000",
+            "-analyzeduration",
+            "5000000",
             "-show_entries",
             "stream=index,codec_type,codec_name,profile,pix_fmt,width,height,channels,sample_rate,bit_rate:stream_disposition=default:stream_tags=language,title",
             "-of",

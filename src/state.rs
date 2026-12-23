@@ -60,6 +60,7 @@ pub struct AppState {
     pub settings: RwLock<RuntimeSettings>,
     pub quark: Arc<QuarkDriver>,
     pub chunk_cache: Arc<crate::streaming::chunked::ChunkCache>,
+    pub hls_manager: Arc<crate::streaming::hls::HlsSessionManager>,
     pub proxy_semaphore: RwLock<Arc<Semaphore>>,
     pub active_streams: RwLock<HashMap<String, (ActiveStreamInfo, Option<AbortHandle>)>>,
     /// Per-library mutex so only one scan runs per library at a time

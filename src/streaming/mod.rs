@@ -1,4 +1,5 @@
 pub mod chunked;
+pub mod hls;
 pub mod probe;
 
 use std::future::Future;
@@ -103,8 +104,14 @@ pub async fn stream_quark_file(
 
             let chunk_size = (settings.proxy_chunk_size_mb.clamp(2, 32) as u64) * 1024 * 1024;
             if requested_len <= 2 * 1024 * 1024 {
-                // Serve tiny probes (e.g. MPV header/moov checks) from cache if already present;
+                // Serve tiny probes (e.g. MPV header/moov checks) from cache or HotRange if already present;
                 // otherwise fall through to single-stream passthrough to avoid fetching a full chunk.
+                if let Some(slice) = state.chunk_cache.try_get_hot_slice(fid, start, end) {
+                    state
+                        .proxy_tx_bytes
+                        .fetch_add(slice.len() as u64, Ordering::Relaxed);
+                    return (status, build_headers(), Body::from(slice)).into_response();
+                }
                 let idx = start / chunk_size;
                 if idx == end / chunk_size {
                     let key = chunked::ChunkKey {

@@ -74,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
 
     let max_conc = runtime.proxy_max_concurrent.max(1);
     let cache_bytes = runtime.proxy_cache_size_mb * 1024 * 1024;
+    let hls_max_conc = runtime.ffmpeg_max_concurrent.clamp(1, 4);
     let state = Arc::new(AppState {
         started_at: Instant::now(),
         listen_port: bootstrap.server.port,
@@ -85,6 +86,7 @@ async fn main() -> anyhow::Result<()> {
         settings: RwLock::new(runtime),
         quark,
         chunk_cache: Arc::new(streaming::chunked::ChunkCache::new(cache_bytes)),
+        hls_manager: Arc::new(streaming::hls::HlsSessionManager::new(hls_max_conc)),
         proxy_semaphore: RwLock::new(Arc::new(Semaphore::new(max_conc))),
         active_streams: RwLock::new(HashMap::new()),
         scan_locks: Mutex::new(HashMap::new()),
@@ -251,12 +253,20 @@ fn spawn_chunk_cache_reaper(state: Arc<AppState>) {
         ticker.tick().await; // consume immediate tick
         loop {
             ticker.tick().await;
-            // Prune stale HLS active_streams entries (> 45s without segment fetches)
+            // Reap idle local FFmpeg HLS transcode sessions
+            state.hls_manager.reap_idle(&state).await;
+            // Prune stale HLS entries (> 45s) and idle ping-pong play entries (> 12s without active handle)
             {
                 let now = util::now_unix();
                 let mut guard = state.active_streams.write().await;
-                guard.retain(|k, (info, _)| {
-                    !(k.starts_with("hls:") && now.saturating_sub(info.started_at) > 45)
+                guard.retain(|k, (info, handle)| {
+                    if k.starts_with("hls:") && now.saturating_sub(info.started_at) > 45 {
+                        return false;
+                    }
+                    if k.starts_with("play:") && handle.is_none() && now.saturating_sub(info.started_at) > 12 {
+                        return false;
+                    }
+                    true
                 });
             }
             let has_active = !state.active_streams.read().await.is_empty();

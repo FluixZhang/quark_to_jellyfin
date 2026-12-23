@@ -43,6 +43,73 @@ pub fn duration_to_ticks(raw: i64) -> i64 {
     }
 }
 
+pub fn duration_to_secs(raw: i64) -> f64 {
+    (duration_to_ticks(raw) as f64) / 10_000_000.0
+}
+
+/// Estimate total media bitrate (bps) from probed streams or file_size / duration.
+pub fn estimate_source_bitrate(
+    item: &MediaItemRow,
+    probed: Option<&[crate::streaming::probe::ProbedStream]>,
+) -> i64 {
+    if let Some(ps) = probed {
+        let mut video_br = 0i64;
+        let mut audio_br = 0i64;
+        for s in ps {
+            if let Some(br) = s.bit_rate.filter(|&b| b > 0) {
+                match s.codec_type.as_str() {
+                    "video" if video_br == 0 => video_br = br,
+                    "audio" if audio_br == 0 => audio_br = br,
+                    _ => {}
+                }
+            }
+        }
+        if video_br > 0 {
+            return (video_br + audio_br.max(192_000)).min(200_000_000);
+        }
+    }
+    let dur_secs = duration_to_secs(item.duration_ms);
+    if item.file_size > 0 && dur_secs > 1.0 {
+        let bps = ((item.file_size as f64) * 8.0 / dur_secs) as i64;
+        if bps > 100_000 {
+            return bps.min(200_000_000);
+        }
+    }
+    let h = probed
+        .and_then(|ps| ps.iter().find(|s| s.codec_type == "video").and_then(|s| s.height))
+        .or(item.video_height)
+        .unwrap_or(1080);
+    if h >= 2160 {
+        25_000_000
+    } else if h >= 1440 {
+        14_000_000
+    } else if h >= 1080 {
+        8_000_000
+    } else if h >= 720 {
+        4_000_000
+    } else {
+        1_800_000
+    }
+}
+
+/// Estimate bitrate (bps) for a Quark cloud transcode stream.
+pub fn estimate_quark_bitrate(tc: &crate::quark::TranscodeStream, duration_secs: f64) -> i64 {
+    if tc.size > 0 && duration_secs > 1.0 {
+        let bps = ((tc.size as f64) * 8.0 / duration_secs) as i64;
+        if bps > 100_000 {
+            return bps.min(100_000_000);
+        }
+    }
+    match tc.resolution.as_str() {
+        "4k" => 16_000_000,
+        "2k" => 10_000_000,
+        "super" => 5_000_000,
+        "high" => 2_500_000,
+        "normal" => 1_200_000,
+        _ => 650_000,
+    }
+}
+
 pub fn user_data_dto(
     ud: Option<&UserDataRow>,
     unplayed_count: Option<i64>,
@@ -266,6 +333,7 @@ pub fn media_source_dto_with_probe(
 
     normalize_media_streams(&mut streams);
     let runtime_ticks = duration_to_ticks(item.duration_ms);
+    let est_bitrate = estimate_source_bitrate(item, probed);
     let mut map = Map::new();
     map.insert("Id".into(), json!(item.id));
     map.insert("Name".into(), json!(item.name));
@@ -274,6 +342,7 @@ pub fn media_source_dto_with_probe(
     map.insert("Path".into(), json!(item.virtual_path));
     map.insert("Container".into(), json!(container));
     map.insert("Size".into(), json!(item.file_size));
+    map.insert("Bitrate".into(), json!(est_bitrate));
     if runtime_ticks > 0 {
         map.insert("RunTimeTicks".into(), json!(runtime_ticks));
     }
@@ -375,6 +444,7 @@ pub fn transcode_media_source_dto(
 
     normalize_media_streams(&mut streams);
     let runtime_ticks = duration_to_ticks(item.duration_ms);
+    let tc_bitrate = estimate_quark_bitrate(tc, duration_to_secs(item.duration_ms));
     let mut map = Map::new();
     map.insert("Id".into(), json!(source_id));
     map.insert("Name".into(), json!(format!("转码 · {} - {}", tc.label, item.name)));
@@ -382,6 +452,7 @@ pub fn transcode_media_source_dto(
     map.insert("Protocol".into(), json!("File"));
     map.insert("Path".into(), json!(item.virtual_path));
     map.insert("Container".into(), json!(container));
+    map.insert("Bitrate".into(), json!(tc_bitrate));
     if tc.size > 0 {
         map.insert("Size".into(), json!(tc.size));
     }
@@ -475,6 +546,7 @@ pub fn audio_transcode_media_source_dto(
 
     normalize_media_streams(&mut streams);
     let runtime_ticks = duration_to_ticks(item.duration_ms);
+    let est_bitrate = estimate_source_bitrate(item, None);
     let mut map = Map::new();
     map.insert("Id".into(), json!(source_id));
     map.insert("Name".into(), json!(format!("原画 · AAC 兼容 - {}", item.name)));
@@ -482,6 +554,7 @@ pub fn audio_transcode_media_source_dto(
     map.insert("Protocol".into(), json!("File"));
     map.insert("Path".into(), json!(item.virtual_path));
     map.insert("Container".into(), json!(container));
+    map.insert("Bitrate".into(), json!(est_bitrate));
     if item.file_size > 0 {
         map.insert("Size".into(), json!(item.file_size));
     }

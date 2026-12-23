@@ -133,13 +133,20 @@ async fn query_items(
     let include_types = q_get(query, "IncludeItemTypes").filter(|s| !s.is_empty());
     let search_term = q_get(query, "SearchTerm").filter(|s| !s.is_empty());
     let filters = q_get(query, "Filters").filter(|s| !s.is_empty());
+    let ids_param = q_get(query, "Ids").filter(|s| !s.is_empty());
+    let exclude_ids_param = q_get(query, "ExcludeItemIds").filter(|s| !s.is_empty());
+    let name_starts_with = q_get(query, "NameStartsWith").filter(|s| !s.is_empty());
+    let years_param = q_get(query, "Years").filter(|s| !s.is_empty());
 
-    // Match Jellyfin: GET /Items?userId=... with no ParentId/Recursive/filter returns root library views
+    // Match Jellyfin: GET /Items?userId=... with no ParentId/Recursive/filter/Ids returns root library views
     if parent_id.is_none()
         && !recursive
         && include_types.is_none()
         && search_term.is_none()
         && filters.is_none()
+        && ids_param.is_none()
+        && name_starts_with.is_none()
+        && years_param.is_none()
     {
         return views_impl(state).await;
     }
@@ -193,6 +200,71 @@ async fn query_items(
         }
     }
 
+    if let Some(ids_str) = ids_param {
+        let ids: Vec<String> = ids_str
+            .split(',')
+            .map(|s| s.trim().replace('-', ""))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !ids.is_empty() {
+            qb.push(" AND m.id IN (");
+            cqb.push(" AND m.id IN (");
+            let mut sep = qb.separated(", ");
+            let mut csep = cqb.separated(", ");
+            for id in ids {
+                sep.push_bind(id.clone());
+                csep.push_bind(id);
+            }
+            sep.push_unseparated(")");
+            csep.push_unseparated(")");
+        }
+    }
+
+    if let Some(ex_str) = exclude_ids_param {
+        let ids: Vec<String> = ex_str
+            .split(',')
+            .map(|s| s.trim().replace('-', ""))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !ids.is_empty() {
+            qb.push(" AND m.id NOT IN (");
+            cqb.push(" AND m.id NOT IN (");
+            let mut sep = qb.separated(", ");
+            let mut csep = cqb.separated(", ");
+            for id in ids {
+                sep.push_bind(id.clone());
+                csep.push_bind(id);
+            }
+            sep.push_unseparated(")");
+            csep.push_unseparated(")");
+        }
+    }
+
+    if let Some(prefix) = name_starts_with {
+        let pat = format!("{prefix}%");
+        qb.push(" AND m.name LIKE ").push_bind(pat.clone());
+        cqb.push(" AND m.name LIKE ").push_bind(pat);
+    }
+
+    if let Some(years_str) = years_param {
+        let years: Vec<i64> = years_str
+            .split(',')
+            .filter_map(|s| s.trim().parse::<i64>().ok())
+            .collect();
+        if !years.is_empty() {
+            qb.push(" AND m.year IN (");
+            cqb.push(" AND m.year IN (");
+            let mut sep = qb.separated(", ");
+            let mut csep = cqb.separated(", ");
+            for y in years {
+                sep.push_bind(y);
+                csep.push_bind(y);
+            }
+            sep.push_unseparated(")");
+            csep.push_unseparated(")");
+        }
+    }
+
     if let Some(types_str) = include_types {
         let types: Vec<&str> = types_str.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
         if !types.is_empty() {
@@ -207,7 +279,7 @@ async fn query_items(
             sep.push_unseparated(")");
             csep.push_unseparated(")");
         }
-    } else if parent_id.is_none() && !recursive {
+    } else if parent_id.is_none() && !recursive && ids_param.is_none() {
         qb.push(" AND m.item_type IN ('Movie', 'Series')");
         cqb.push(" AND m.item_type IN ('Movie', 'Series')");
     }
@@ -258,9 +330,12 @@ async fn query_items(
     let primary_sort = sort_by.split(',').next().unwrap_or("SortName").trim();
     let order_col = match primary_sort {
         "DateCreated" => "m.created_at",
+        "DateLastContentAdded" => "m.updated_at",
         "PremiereDate" | "ProductionYear" => "COALESCE(m.year, 0)",
         "DatePlayed" => "COALESCE(u.last_played_at, 0)",
+        "PlayCount" => "COALESCE(u.play_count, 0)",
         "IndexNumber" => "COALESCE(m.season_number, 0), COALESCE(m.episode_number, 0)",
+        "Name" => "m.name",
         "Random" => "RANDOM()",
         _ => "m.sort_name",
     };
@@ -349,8 +424,9 @@ pub async fn latest_items(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(_user_id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
+    let query = merge_query_pairs(pairs);
     let auth = match require_auth(&state, &headers, &query).await {
         Ok(u) => u,
         Err(r) => return r,
@@ -361,8 +437,9 @@ pub async fn latest_items(
 pub async fn latest_items_no_user(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
+    let query = merge_query_pairs(pairs);
     let auth = match require_auth(&state, &headers, &query).await {
         Ok(u) => u,
         Err(r) => return r,
@@ -381,27 +458,45 @@ async fn latest_impl(
         .map(|s| s.replace('-', ""));
     let parent_id = parent_id_norm.as_deref();
     let limit = q_i64(query, "Limit").unwrap_or(16).clamp(1, 100);
+    let include_types = q_get(query, "IncludeItemTypes").filter(|s| !s.is_empty());
+    let is_played_param = q_get(query, "IsPlayed").map(|v| v.to_ascii_lowercase());
 
-    let rows: Vec<MediaItemRow> = if let Some(pid) = parent_id {
-        sqlx::query_as(
-            "SELECT * FROM media_items WHERE library_id = ? AND item_type IN ('Movie', 'Series')
-             ORDER BY updated_at DESC LIMIT ?",
-        )
-        .bind(pid)
-        .bind(limit)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default()
+    let mut qb = QueryBuilder::new(
+        "SELECT m.* FROM media_items m LEFT JOIN user_data u ON u.item_id = m.id AND u.user_id = ",
+    );
+    qb.push_bind(user_id);
+    qb.push(" WHERE 1=1");
+
+    if let Some(pid) = parent_id {
+        qb.push(" AND m.library_id = ").push_bind(pid);
+    }
+
+    if let Some(types_str) = include_types {
+        let types: Vec<&str> = types_str
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !types.is_empty() {
+            qb.push(" AND m.item_type IN (");
+            let mut sep = qb.separated(", ");
+            for t in types {
+                sep.push_bind(t);
+            }
+            sep.push_unseparated(")");
+        }
     } else {
-        sqlx::query_as(
-            "SELECT * FROM media_items WHERE item_type IN ('Movie', 'Series')
-             ORDER BY updated_at DESC LIMIT ?",
-        )
-        .bind(limit)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default()
-    };
+        qb.push(" AND m.item_type IN ('Movie', 'Series')");
+    }
+
+    if matches!(is_played_param.as_deref(), Some("false" | "0")) {
+        qb.push(" AND COALESCE(u.played, 0) = 0");
+    } else if matches!(is_played_param.as_deref(), Some("true" | "1")) {
+        qb.push(" AND COALESCE(u.played, 0) = 1");
+    }
+
+    qb.push(" ORDER BY m.updated_at DESC LIMIT ").push_bind(limit);
+    let rows: Vec<MediaItemRow> = qb.build_query_as().fetch_all(&state.db).await.unwrap_or_default();
 
     let dtos = hydrate_items(state, user_id, token, &rows).await;
     Json(Value::Array(dtos)).into_response()
@@ -411,8 +506,9 @@ pub async fn resume_items(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(_user_id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
+    let query = merge_query_pairs(pairs);
     let auth = match require_auth(&state, &headers, &query).await {
         Ok(u) => u,
         Err(r) => return r,
@@ -423,8 +519,9 @@ pub async fn resume_items(
 pub async fn resume_items_no_user(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Response {
+    let query = merge_query_pairs(pairs);
     let auth = match require_auth(&state, &headers, &query).await {
         Ok(u) => u,
         Err(r) => return r,
@@ -438,22 +535,42 @@ async fn resume_impl(
     token: Option<&str>,
     query: &HashMap<String, String>,
 ) -> Response {
+    let start_index = q_i64(query, "StartIndex").unwrap_or(0).max(0);
     let limit = q_i64(query, "Limit").unwrap_or(12).clamp(1, 100);
-    let rows: Vec<MediaItemRow> = sqlx::query_as(
-        "SELECT m.* FROM media_items m
-         JOIN user_data u ON u.item_id = m.id AND u.user_id = ?
-         WHERE u.playback_position_ticks > 0 AND u.played = 0
-         ORDER BY COALESCE(u.last_played_at, 0) DESC LIMIT ?",
-    )
-    .bind(user_id)
-    .bind(limit)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
+    let parent_id_norm = q_get(query, "ParentId")
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('-', ""));
+    let parent_id = parent_id_norm.as_deref();
 
-    let total = rows.len();
+    let mut qb = QueryBuilder::new(
+        "SELECT m.* FROM media_items m
+         JOIN user_data u ON u.item_id = m.id AND u.user_id = ",
+    );
+    qb.push_bind(user_id);
+    qb.push(" WHERE u.playback_position_ticks > 0 AND u.played = 0");
+
+    let mut cqb = QueryBuilder::new(
+        "SELECT COUNT(*) FROM media_items m
+         JOIN user_data u ON u.item_id = m.id AND u.user_id = ",
+    );
+    cqb.push_bind(user_id);
+    cqb.push(" WHERE u.playback_position_ticks > 0 AND u.played = 0");
+
+    if let Some(pid) = parent_id {
+        qb.push(" AND m.library_id = ").push_bind(pid);
+        cqb.push(" AND m.library_id = ").push_bind(pid);
+    }
+
+    qb.push(" ORDER BY COALESCE(u.last_played_at, 0) DESC LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(start_index);
+
+    let total: i64 = cqb.build_query_scalar().fetch_one(&state.db).await.unwrap_or(0);
+    let rows: Vec<MediaItemRow> = qb.build_query_as().fetch_all(&state.db).await.unwrap_or_default();
+
     let dtos = hydrate_items(state, user_id, token, &rows).await;
-    Json(json!({ "Items": dtos, "TotalRecordCount": total, "StartIndex": 0 })).into_response()
+    Json(json!({ "Items": dtos, "TotalRecordCount": total, "StartIndex": start_index })).into_response()
 }
 
 pub async fn get_item_for_user(
@@ -709,7 +826,8 @@ pub async fn search_hints(
                 "Name": r.name,
                 "Type": r.item_type,
                 "ProductionYear": r.year,
-                "MediaType": if r.item_type == "Series" { Value::Null } else { json!("Video") }
+                "MediaType": if r.item_type == "Series" { "Unknown" } else { "Video" },
+                "Artists": []
             })
         })
         .collect();
@@ -731,14 +849,42 @@ pub async fn item_counts(
         .fetch_one(&state.db).await.unwrap_or(0);
     let ep_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_items WHERE item_type='Episode'")
         .fetch_one(&state.db).await.unwrap_or(0);
+    let item_count = movie_count + series_count + ep_count;
     Json(json!({
         "MovieCount": movie_count,
         "SeriesCount": series_count,
         "EpisodeCount": ep_count,
         "ArtistCount": 0,
-        "AlbumCount": 0,
+        "ProgramCount": 0,
+        "TrailerCount": 0,
         "SongCount": 0,
-        "BoxSetCount": 0
+        "AlbumCount": 0,
+        "MusicVideoCount": 0,
+        "BoxSetCount": 0,
+        "BookCount": 0,
+        "ItemCount": item_count
+    }))
+    .into_response()
+}
+
+pub async fn root_folder(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(r) = require_auth(&state, &headers, &query).await {
+        return r;
+    }
+    let sid = state.settings_snapshot().await.server_id;
+    Json(json!({
+        "Id": sid,
+        "Name": "Media Folders",
+        "ServerId": sid,
+        "Type": "AggregateFolder",
+        "IsFolder": true,
+        "LocationType": "FileSystem",
+        "ImageTags": {},
+        "BackdropImageTags": []
     }))
     .into_response()
 }
@@ -747,16 +893,26 @@ pub async fn empty_query_result() -> Json<Value> {
     Json(json!({ "Items": [], "TotalRecordCount": 0, "StartIndex": 0 }))
 }
 
-pub async fn empty_theme_media() -> Json<Value> {
+pub async fn empty_theme_media(Path(item_id): Path<String>) -> Json<Value> {
+    let owner_id = item_id.replace('-', "");
     Json(json!({
-        "ThemeVideosResult": { "Items": [], "TotalRecordCount": 0, "StartIndex": 0 },
-        "ThemeSongsResult": { "Items": [], "TotalRecordCount": 0, "StartIndex": 0 },
-        "SoundtrackSongsResult": { "Items": [], "TotalRecordCount": 0, "StartIndex": 0 }
+        "ThemeVideosResult": { "Items": [], "TotalRecordCount": 0, "StartIndex": 0, "OwnerId": owner_id },
+        "ThemeSongsResult": { "Items": [], "TotalRecordCount": 0, "StartIndex": 0, "OwnerId": owner_id },
+        "SoundtrackSongsResult": { "Items": [], "TotalRecordCount": 0, "StartIndex": 0, "OwnerId": owner_id }
     }))
+}
+
+pub async fn empty_theme_media_single(Path(item_id): Path<String>) -> Json<Value> {
+    let owner_id = item_id.replace('-', "");
+    Json(json!({ "Items": [], "TotalRecordCount": 0, "StartIndex": 0, "OwnerId": owner_id }))
 }
 
 pub async fn empty_filters() -> Json<Value> {
     Json(json!({ "Genres": [], "Tags": [], "OfficialRatings": [], "Years": [] }))
+}
+
+pub async fn empty_filters2() -> Json<Value> {
+    Json(json!({ "Genres": [], "Tags": [], "AudioLanguages": [], "SubtitleLanguages": [] }))
 }
 
 async fn hydrate_items(

@@ -158,6 +158,11 @@ pub struct RuntimeSettings {
     pub proxy_rate_limit_mbps: u64, // 0 = unlimited, MB/s per active stream
     pub enable_transcode_sources: bool,
     pub enable_audio_transcode: bool,
+    // Adaptive bitrate transcoding (MaxStreamingBitrate)
+    pub transcode_mode: String,       // hybrid | quark_only | local_only | off
+    pub ffmpeg_max_concurrent: usize, // 1..=4 (default 1)
+    pub ffmpeg_max_threads: usize,    // 1..=16 (default 4)
+    pub ffmpeg_max_height: u32,       // 360..=2160 (default 1080)
     // Sync settings
     pub scan_interval_secs: u64,
     pub webhook_debounce_secs: u64,
@@ -196,6 +201,10 @@ impl RuntimeSettings {
             proxy_rate_limit_mbps: 0,
             enable_transcode_sources: false,
             enable_audio_transcode: false,
+            transcode_mode: "hybrid".to_string(),
+            ffmpeg_max_concurrent: 1,
+            ffmpeg_max_threads: 4,
+            ffmpeg_max_height: 1080,
             scan_interval_secs: 3600,
             webhook_debounce_secs: 15,
             webhook_delay_secs: 3,

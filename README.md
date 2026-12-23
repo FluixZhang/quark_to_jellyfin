@@ -1,11 +1,11 @@
 # quark-to-jellyfin
 
-将夸克网盘代理为兼容 **Jellyfin 10.11** 协议的媒体服务端（Rust + Axum + SQLite，内置 React + Tailwind 管理后台）。
+将夸克网盘代理为兼容 **Jellyfin 12.4** 协议的媒体服务端（Rust + Axum + SQLite，内置 React + Tailwind 管理后台）。
 
 - **服务端口**：默认 `8096`
 - **管理后台**：`http://<host>:8096/admin`
 - **Docker 镜像**：`fluix0/quark-to-jellyfin:latest`
-- **已适配客户端**：Tsukimi、Findroid（Android）、Streamyfin 等
+- **已适配客户端**：AFinity（Jellyfin 12.0+）、Tsukimi、Findroid（Android）、Streamyfin 等
 
 ---
 
@@ -17,6 +17,7 @@
   - 支持 `Season` / `Episode` 图片继承（`Primary`: `Episode → Season → Series`、`Season → Series`；`Backdrop`: `Episode/Season → Series`；输出 `SeriesPrimaryImageTag`）。
 - **流媒体代理与转码**
   - 并发分片预取 + 内存 LRU 缓存（单流背压控制、空闲自动清理）。
+  - **标准 `MaxStreamingBitrate` 自适应码率切换**（支持 `hybrid` 智能混合 / `quark_only` / `local_only` / `off`）：客户端切画质/码率时优先匹配夸克云端 `v2/play` 最优档位（0 CPU、省带宽），无可用档位或切换非默认音轨时自动回退本机限流 FFmpeg 动态 VOD HLS 软转（支持按需起停、并发/线程/最高分辨率保护与空闲回收）。
   - 可选 **夸克云端转码播放源**（`v2/play`，支持渐进式 MP4 与 HLS `.m3u8` 重写/分片代理，带 `.quark.cn` 域名 SSRF 防护）。
   - 可选 **服务端 HTTP Matroska 实时音频转码**（`ffmpeg` 视频直拷 + 内封字幕直拷 + 音频转 `AAC 2.0`）。
   - **`ffprobe` 智能探测与缓存**：首次播放或后台点击「明细」时探测真实视频/音轨/内封字幕并缓存到 SQLite，默认优先标记 `AAC (≤2ch)` 为 `DefaultAudioStreamIndex`。
@@ -38,9 +39,9 @@
 │   ├── config.rs            # 启动配置与运行时设置结构
 │   ├── state.rs             # AppState、活跃流、网速计数、日志环缓冲
 │   ├── tasks.rs             # 统一后台任务与日志追踪
-│   ├── api/                 # Jellyfin 10.11 兼容 API
+│   ├── api/                 # Jellyfin 12.4 兼容 API
 │   │   ├── mod.rs           # 路由注册（含大小写镜像与 /emby 前缀）
-│   │   ├── system.rs        # /System/Info、/System/Info/Public (10.11.0)
+│   │   ├── system.rs        # /System/Info、/System/Info/Public (12.4.0)、/System/Info/Storage
 │   │   ├── auth.rs          # 登录、Token 解析、User Policy/SessionInfo DTO
 │   │   ├── items.rs         # 库、剧集、季、集、搜索、Suggestions、图片标签继承
 │   │   ├── dto.rs           # BaseItemDto / MediaSourceInfo / MediaStream / 时长换算
@@ -125,11 +126,11 @@ docker compose down
 ## 开发维护注意事项
 
 1. **Docker 依赖缓存指纹**：[Dockerfile](Dockerfile) 第 11 步预编译依赖层使用 `cargo build --release --locked --quiet`，**不要**单独在预编译层加 `RUSTFLAGS`，否则会导致第 15 步全量重编所有依赖。
-2. **Jellyfin 10.11 / Findroid 兼容性**：
-   - `System/Info` 与 `System/Info/Public` 版本号保持 `10.11.0`。
+2. **Jellyfin 12.4 / AFinity / Findroid 兼容性**：
+   - `System/Info` 与 `System/Info/Public` 版本号保持 `12.4.0`（满足 `jellyfin-sdk-kotlin` v1.9.x 3 段语义版本与 AFinity `>= 12.0` 要求）。
    - `jellyfin-sdk-kotlin` 对 ID 会传带短横线 UUID（`8-4-4-4-12`），新增接口查库前需 `replace('-', "")`。
-   - `GET /Items?userId=...` 无筛选条件时应返回根目录媒体库视图（`CollectionFolder`）；重复查询参数（如多个 `includeItemTypes`）需用 `Query<Vec<(String, String)>>` 合并。
-   - 必填字段：`UserData.{Key, ItemId}`、`MediaSourceInfo.TranscodingSubProtocol`、`MediaStream.IsOriginal` 及非空布尔字段。
+   - `GET /Items?userId=...` 无筛选条件时应返回根目录媒体库视图（`CollectionFolder`）；支持 `Ids`/`ExcludeItemIds`/`NameStartsWith`/`Years`，重复查询参数（如多个 `includeItemTypes`）需用 `Query<Vec<(String, String)>>` 合并。
+   - 必填字段：`UserData.{Key, ItemId}`、`MediaSourceInfo.TranscodingSubProtocol`、`MediaStream.IsOriginal`、`DisplayPreferencesDto` 尺寸/滚动/显示布尔、`ItemCounts` 全 12 计数、`ThemeMediaResult.OwnerId`、`SearchHint.Artists` 及非空布尔字段。
 3. **夸克时长单位**：夸克接口返回的视频 `duration` 为**秒**（历史列名仍为 `duration_ms`），输出 Jellyfin `RunTimeTicks` 时统一走 `src/api/dto.rs::duration_to_ticks()`。
 4. **夸克转码代理**：`v2/play` 返回的 MP4 与 HLS `.m3u8` / `.ts` 分片均校验 `Cookie + Referer + UA`（不带返回 `HTTP 412`），不可直接 302 给裸播放器。
 5. **敏感文件**：不要提交 `cookie.txt`、`r_out.txt`、`config.toml`、`data/`、`*.db`。
