@@ -4,7 +4,7 @@
 
 - **服务端口**：默认 `8096`
 - **管理后台**：`http://<host>:8096/admin`
-- **Docker 镜像**：`fluix0/quark-to-jellyfin:latest`
+- **Docker 镜像**：`ghcr.io/fluixzhang/quark-to-jellyfin:latest`（多架构 `linux/amd64` / `linux/arm64`，由 GitHub Actions 自动构建）
 - **已适配客户端**：AFinity（Jellyfin 12.0+）、Tsukimi、Findroid（Android）、Streamyfin 等
 
 ---
@@ -91,17 +91,32 @@ cargo run
 
 ## Docker 部署与构建
 
+镜像由 GitHub Actions 自动构建并发布到 GitHub Container Registry（`ghcr.io/fluixzhang/quark-to-jellyfin`，同时提供 `linux/amd64` 与 `linux/arm64`）。
+
 ```bash
-# 启动
+# 拉取并启动
 docker compose up -d
 
-# 修改代码后增量构建并推送镜像
-docker compose build
-docker push fluix0/quark-to-jellyfin:latest
+# 更新到最新镜像
+docker compose pull && docker compose up -d
 
 # 停止本地容器
 docker compose down
+
+# 本地改代码后自行构建并推送（需先用有 write:packages 权限的 token 登录）
+echo "$GHCR_TOKEN" | docker login ghcr.io -u FluixZhang --password-stdin
+docker build -t ghcr.io/fluixzhang/quark-to-jellyfin:latest .
+docker push ghcr.io/fluixzhang/quark-to-jellyfin:latest
 ```
+
+**自动构建触发规则**（详见 [`.github/workflows/docker.yml`](.github/workflows/docker.yml)）：
+
+| 触发 | 产出的 tag |
+| :--- | :--- |
+| 推送到 `main` | `latest`、`main`、`sha-<短哈希>` |
+| 推送 `v*` tag | 上述 + `1.2.3`、`1.2` |
+| Pull Request | 仅验证构建，不推送 |
+| 手动 `workflow_dispatch` | 同 `main` |
 
 ### 常用环境变量
 
